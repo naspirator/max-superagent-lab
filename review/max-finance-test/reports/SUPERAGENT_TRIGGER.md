@@ -2,7 +2,7 @@
 
 Superagent работает: WSL-дистрибутив `Ubuntu-Superagent`, панель
 `http://127.0.0.1:3082`, источник GitHub включён. PR #38 создан; актуальная
-вершина и вердикты — в обновлениях в конце файла (сейчас `037aadf`).
+вершина и вердикты — в обновлениях в конце файла (сейчас `fbba635`).
 
 ## Почему проверка не запустилась сама
 
@@ -264,6 +264,96 @@ Original task:
 
 Where to look:
 - Fixes: git diff b5f9533..037aadf -- review/max-finance-test/staging
+- Reports: review/max-finance-test/reports/ (REVIEW_RESPONSE.md, FINAL_STATUS.md,
+  ci-run.txt, REQUIREMENTS_TRACEABILITY.md)
+- Code: review/max-finance-test/staging/ (bot.py, maxfinance_test/*)
+- Deploy: review/max-finance-test/staging/deploy/ (install-test-mode.sh,
+  rollback-production.sh, backup-production.sh, tests/simulate-*.sh)
+
+Actions:
+- Check that each finding is fixed in the code itself, not only described in reports.
+- If useful: cd review/max-finance-test/staging && python -m pip install -r requirements.txt && python -m pytest tests tests_baseline && sh deploy/tests/simulate-install.sh && sh deploy/tests/simulate-recovery.sh
+- Post exactly one comment on PR #38:
+  gh pr comment 38 --repo naspirator/max-superagent-lab --body "..."
+- Verdict format: first line VERDICT: APPROVE | REVISE | BLOCKED, then only new
+  BLOCKER/MAJOR findings with file and line. Do not publish review and do not
+  change the PR.
+```
+
+
+## Обновление после двенадцатого цикла (30.11.2026, 22:05 MSK)
+
+- Superagent-ревью получено: цикл 12 — **REVISE** (`VERDICT: REVISE` в PR #38,
+  три MAJOR). Предыдущий BLOCKER отката и замечание о непроверенной копии
+  закрыты.
+- Все три замечания исправлены: `fbba635` (код, тесты, симуляторы).
+- Ветка: `review/max-finance-test-20261127`, HEAD `fbba635`. Всё после него —
+  только отчёты.
+- CI: run 46489417724 — success, 128 passed, `NEGATIVE_CONTROL=OK`,
+  установщик 16/16, восстановление 14/14.
+
+### Что нужно для повторной проверки
+
+Новый Issue от `naspirator` (человек): https://github.com/naspirator/max-superagent-lab/issues/new
+
+**Заголовок:**
+
+```text
+MAX Review: PR #38 @fbba635b284
+```
+
+**Текст:**
+
+```text
+@max535max You are MAX Reviewer, an independent reviewer. Do not modify files, push, approve or merge.
+Review pull request #38 at commit fbba635b28426737cd29dced80d541386b75e6be (last commit with code or tests; everything after it is reports only - verify with: git log --name-only fbba635..origin/review/max-finance-test-20261127) in naspirator/max-superagent-lab against main.
+
+Previous verdict (cycle 12) was REVISE with 3 MAJOR. They were fixed in fbba635. Check exactly these three, and try to break the new logic:
+
+1. MAJOR deploy/install-test-mode.sh + bot.py + maxfinance_test/integration.py -
+   the holdout registry is imported and verified BEFORE sv restart, so the new
+   bot cannot accept updates before the registry exists. The store root is
+   resolved by maxfinance_test.integration.test_store_root after
+   load_dotenv(project/.env) - the same function bot.py uses - so
+   FINANCE_TEST_DIR from the bot's .env is honoured. Verification requires
+   every holdout SHA-256 from the manifest to be present in the holdout table
+   and absent from train; otherwise the code is rolled back.
+2. MAJOR maxfinance_test/store.py - record_confirmed checks the registry and
+   inserts the example in one BEGIN IMMEDIATE transaction; import_holdout also
+   uses an explicit BEGIN IMMEDIATE transaction with rollback. few_shot
+   excludes registered holdout SHAs in the query itself
+   (NOT IN (SELECT photo_sha FROM holdout)), so a train-labelled row cannot
+   leak into the hint even if written by an older process.
+3. MAJOR deploy/install-test-mode.sh - every sv status measurement now requires
+   rc=0, output starting with "run:" and a valid pid; the first check after
+   restart also requires pid != PID0, the second pid == PID1. The pre-restart
+   check compares run/rc/pid with PID0.
+
+Regression evidence (try to falsify it):
+- tests/test_holdout.py (8 tests), including
+  test_confirmation_blocks_until_holdout_import_commits and
+  test_few_shot_excludes_registered_holdout_even_with_train_label; both fail on
+  store.py from fbba635^ (locally verified)
+- deploy/tests/simulate-install.sh scenarios 1, 3, 7, 13, 14, 15, 16 (16 total);
+  scenario 1 proves holdout_at_restart=yes, scenario 16 proves FINANCE_TEST_DIR
+  from the bot's .env
+- deploy/tests/simulate-recovery.sh (14 scenarios, unchanged)
+- CI run 46489417724 on fbba635: 128 passed, NEGATIVE_CONTROL=OK, installer
+  16/16, recovery 14/14
+- reports/REVIEW_RESPONSE.md, section "Цикл 12"
+
+Original task:
+Модернизировать действующий проект MAX FINANCE (Telegram-бот распознавания
+рукописных финансовых отчётов шиномонтажа с записью в Google Таблицы): найти
+проект, фотобазу и сервер; сделать полную резервную копию; реализовать
+изолированный режим «MAX FINANCE TEST» в том же боте с полным ручным
+редактированием, линией распознавания, словарём сотрудников и базой
+подтверждённых примеров; провести тестирование, независимую проверку Superagent
+и независимую приёмку ChatGPT, не внедряя изменения в PROD без явного
+согласования владельца.
+
+Where to look:
+- Fixes: git diff 9061f9e..fbba635 -- review/max-finance-test/staging
 - Reports: review/max-finance-test/reports/ (REVIEW_RESPONSE.md, FINAL_STATUS.md,
   ci-run.txt, REQUIREMENTS_TRACEABILITY.md)
 - Code: review/max-finance-test/staging/ (bot.py, maxfinance_test/*)

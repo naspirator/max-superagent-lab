@@ -59,17 +59,17 @@
 | Код | Проверки |
 |---|---|
 | `maxfinance_test/store.py` (эталоны, holdout, ошибки) | `tests/test_store.py`: `test_confirmed_example_requires_valid_report`, `test_duplicate_confirmation_is_rejected`, `test_holdout_never_used_for_few_shot`, `test_error_types_recorded`, `test_export_examples` |
-| Реестр holdout по SHA-256: `holdout(photo_sha,...)`, принудительный `split="holdout"` | `tests/test_holdout.py` (4 passed): `test_holdout_photo_never_becomes_training_example`, `test_holdout_import_is_idempotent_and_skips_train`, `test_holdout_import_rejects_broken_sha`, `test_holdout_table_is_added_to_existing_database`; `tests/test_flow.py::test_confirm_of_holdout_photo_is_saved_as_holdout`; импорт — `tools/import_holdout.py` (на реальном манифесте: 5 записей) |
+| Реестр holdout по SHA-256: `holdout(photo_sha,...)`, принудительный `split="holdout"` | `tests/test_holdout.py` (8 passed): `test_holdout_photo_never_becomes_training_example`, `test_holdout_import_is_idempotent_and_skips_train`, `test_holdout_import_rejects_broken_sha`, `test_holdout_table_is_added_to_existing_database`, `test_late_holdout_import_demotes_saved_train_example`, `test_lost_holdout_table_in_schema_2_is_damage_not_migration`, `test_few_shot_excludes_registered_holdout_even_with_train_label`, `test_confirmation_blocks_until_holdout_import_commits`; `tests/test_flow.py::test_confirm_of_holdout_photo_is_saved_as_holdout`; импорт — `tools/import_holdout.py` (на реальном манифесте: 5 записей) |
 
 ## 8. Тестирование
 
 | Прогон | Результат |
 |---|---|
-| Полный набор в чистом клоне | 119 + 7 baseline (126), `exit=0` |
-| По файлам (для матрицы) | model 30, ui 11, flow 8, ocr 13, aliases 8, store 17, holdout 6, isolation 7, dispatch 4, cycle3 15, baseline 7 — все exit=0 |
+| Полный набор в чистом клоне | 121 + 7 baseline (128), `exit=0` |
+| По файлам (для матрицы) | model 30, ui 11, flow 8, ocr 13, aliases 8, store 17, holdout 8, isolation 7, dispatch 4, cycle3 15, baseline 7 — все exit=0 |
 | Отрицательный контроль | `OLD_IMPLEMENTATION=FAIL`, `CURRENT_IMPLEMENTATION=PASS`, `NEGATIVE_CONTROL=OK` |
-| Симуляторы развёртывания | установщик 13/13, восстановление 14/14 (`deploy/tests/`) |
-| Независимый прогон в CI | run 46467126813 (head `037aadf`) — success: 126 passed, отрицательный контроль OK, установщик 13/13, восстановление 14/14 |
+| Симуляторы развёртывания | установщик 16/16, восстановление 14/14 (`deploy/tests/`) |
+| Независимый прогон в CI | run 46489417724 (head `fbba635`) — success: 128 passed, отрицательный контроль OK, установщик 16/16, восстановление 14/14 |
 
 ## 9. Независимая проверка Superagent — **REVISE, исправлено, нужен новый вердикт**
 
@@ -84,6 +84,12 @@
 ещё мог попасть в обучение, непроверенная копия оставалась на диске).
 Исправления — `037aadf`. Подробно: `reports/REVIEW_RESPONSE.md` (раздел
 одиннадцатого цикла). Текст повторного запроса: `reports/SUPERAGENT_TRIGGER.md`.
+
+Цикл 12 (30.11.2026): снова `VERDICT: REVISE` — 3 MAJOR (реестр holdout
+импортировался после запуска polling и не учитывал `FINANCE_TEST_DIR` из
+`.env`; гонка между подтверждением фото и импортом holdout; неполная проверка
+`sv status` после перезапуска). Исправления — `fbba635`. Подробно:
+`reports/REVIEW_RESPONSE.md` (раздел двенадцатого цикла).
 
 ## 10. Независимая приёмка ChatGPT
 
