@@ -1,8 +1,8 @@
-﻿# Как запустить независимую проверку Superagent
+# Как запустить независимую проверку Superagent
 
 Superagent работает: WSL-дистрибутив `Ubuntu-Superagent`, панель
 `http://127.0.0.1:3082`, источник GitHub включён. PR #38 создан; актуальная
-вершина и вердикты — в обновлениях в конце файла (сейчас `fbba635`).
+вершина и вердикты — в обновлениях в конце файла (сейчас `0cf75c0`).
 
 ## Почему проверка не запустилась сама
 
@@ -362,6 +362,89 @@ Where to look:
 
 Actions:
 - Check that each finding is fixed in the code itself, not only described in reports.
+- If useful: cd review/max-finance-test/staging && python -m pip install -r requirements.txt && python -m pytest tests tests_baseline && sh deploy/tests/simulate-install.sh && sh deploy/tests/simulate-recovery.sh
+- Post exactly one comment on PR #38:
+  gh pr comment 38 --repo naspirator/max-superagent-lab --body "..."
+- Verdict format: first line VERDICT: APPROVE | REVISE | BLOCKED, then only new
+  BLOCKER/MAJOR findings with file and line. Do not publish review and do not
+  change the PR.
+```
+
+## Обновление после тринадцатого цикла (30.11.2026, 22:45 MSK)
+
+- Superagent-ревью получено: цикл 13 — **REVISE** (`VERDICT: REVISE` в PR #38,
+  один MAJOR: автозапуск runit в окне между заменой файлов и импортом
+  реестра). Остальные замечания закрыты.
+- MAJOR исправлен: `0cf75c0` — подтверждённая остановка службы до замены
+  файлов, запуск только после импорта реестра; новые сценарии 17-19
+  установщика.
+- Ветка: `review/max-finance-test-20261127`, HEAD `0cf75c0`. Всё после него —
+  только отчёты.
+- CI: run 46496077604 — success, 128 passed, `NEGATIVE_CONTROL=OK`,
+  установщик 19/19, восстановление 14/14.
+
+### Что нужно для повторной проверки
+
+Новый Issue от `naspirator` (человек): https://github.com/naspirator/max-superagent-lab/issues/new
+
+**Заголовок:**
+
+```text
+MAX Review: PR #38 @0cf75c06801
+```
+
+**Текст:**
+
+```text
+@max535max You are MAX Reviewer, an independent reviewer. Do not modify files, push, approve or merge.
+Review pull request #38 at commit 0cf75c06801806c7c8c66e1236150643394f448d (last commit with code or tests; everything after it is reports only - verify with: git log --name-only 0cf75c0..origin/review/max-finance-test-20261127) in naspirator/max-superagent-lab against main.
+
+Previous verdict (cycle 13) was REVISE with 1 MAJOR. It was fixed in 0cf75c0. Check exactly this finding, and try to break the new logic:
+
+1. MAJOR deploy/install-test-mode.sh - the service is stopped (sv down) and the
+   stop is verified by state (output starts with "down:", rc=1) BEFORE any file
+   is replaced, so runit cannot auto-start the new code in the window between
+   the swap and the holdout import. After the registry import the installer
+   re-checks that the service is still stopped, then runs sv up only when the
+   registry covers every manifest SHA-256. A stray start is stopped and rolls
+   back; a failed/ unconfirmed stop aborts with rc=2 and does not touch files.
+   The rollback brings the restored code up via sv up and sv restart.
+
+Regression evidence (try to falsify it):
+- deploy/tests/simulate-install.sh scenario 17 - runit emulator starts the
+  service as soon as the new bot.py appears without the holdout registry, if the
+  service was not stopped; the import is artificially slowed (HOLDOUT_SLEEP_MS)
+  to keep the window wide. On installer fbba635 the scenario fails with
+  auto_start_before_registry=yes; on 0cf75c0 it passes with down_bot=old and
+  holdout_at_start=yes
+- scenario 18 - sv down returns an error: rc=2, no files changed, no start
+- scenario 19 - sv down returns 0 but the service keeps running: rc=2, no files
+  changed
+- deploy/tests/simulate-recovery.sh (14 scenarios, unchanged)
+- CI run 46496077604 on 0cf75c0: 128 passed, NEGATIVE_CONTROL=OK, installer 19/19,
+  recovery 14/14
+- reports/REVIEW_RESPONSE.md, section "Цикл 13"
+
+Original task:
+Модернизировать действующий проект MAX FINANCE (Telegram-бот распознавания
+рукописных финансовых отчётов шиномонтажа с записью в Google Таблицы): найти
+проект, фотобазу и сервер; сделать полную резервную копию; реализовать
+изолированный режим «MAX FINANCE TEST» в том же боте с полным ручным
+редактированием, линией распознавания, словарём сотрудников и базой
+подтверждённых примеров; провести тестирование, независимую проверку Superagent
+и независимую приёмку ChatGPT, не внедряя изменения в PROD без явного
+согласования владельца.
+
+Where to look:
+- Fixes: git diff fbba635..0cf75c0 -- review/max-finance-test/staging
+- Reports: review/max-finance-test/reports/ (REVIEW_RESPONSE.md, FINAL_STATUS.md,
+  ci-run.txt, REQUIREMENTS_TRACEABILITY.md)
+- Code: review/max-finance-test/staging/ (bot.py, maxfinance_test/*)
+- Deploy: review/max-finance-test/staging/deploy/ (install-test-mode.sh,
+  rollback-production.sh, backup-production.sh, tests/simulate-*.sh)
+
+Actions:
+- Check that the finding is fixed in the code itself, not only described in reports.
 - If useful: cd review/max-finance-test/staging && python -m pip install -r requirements.txt && python -m pytest tests tests_baseline && sh deploy/tests/simulate-install.sh && sh deploy/tests/simulate-recovery.sh
 - Post exactly one comment on PR #38:
   gh pr comment 38 --repo naspirator/max-superagent-lab --body "..."
