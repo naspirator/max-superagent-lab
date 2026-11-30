@@ -19,11 +19,21 @@ from .handlers import ModeHandlers
 from .store import TEST_DB_NAME, ModeStore
 
 
+def test_store_root(base: Path | str) -> Path:
+    """Хранилище тестового режима, которое увидит бот.
+
+    Единственная точка вычисления: установщик вызывает её же после загрузки
+    .env бота, поэтому реестр holdout импортируется в то же хранилище, а не в
+    каталог по умолчанию.
+    """
+    return Path(os.getenv("FINANCE_TEST_DIR", str(Path(base) / "test-mode"))).resolve()
+
+
 class UnavailableTestMode:
     """Fail-closed заглушка: при сбое TEST фото и команды не уходят в WORK."""
 
     def __init__(self, base: Path | str):
-        self.root = Path(os.getenv("FINANCE_TEST_DIR", str(Path(base) / "test-mode"))).resolve()
+        self.root = test_store_root(base)
         self.router = Router()
         self.router.message.register(
             self.blocked_command,
@@ -92,7 +102,7 @@ class UnavailableTestMode:
 
 def create_test_handlers(base: Path | str, prod_db: Path | str | None,
                          prod_sheet_id: str | None, client, admin_id: int) -> ModeHandlers:
-    root = Path(os.getenv("FINANCE_TEST_DIR", str(Path(base) / "test-mode"))).resolve()
+    root = test_store_root(base)
     test_sheet_id = os.getenv("TEST_GOOGLE_SHEET_ID") or None
     store = ModeStore(
         root,

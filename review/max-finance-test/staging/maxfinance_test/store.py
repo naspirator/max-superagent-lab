@@ -481,33 +481,43 @@ class ModeStore:
         """
         added = 0
         demoted = 0
-        with closing(self.connect()) as db, db:
-            for record in records:
-                if not isinstance(record, dict):
-                    raise ValueError("Запись holdout должна быть объектом")
-                if str(record.get("split") or "").strip().lower() != "holdout":
-                    continue
-                sha = _norm_sha(record.get("sha256"))
-                if not db.execute(
-                    "SELECT 1 FROM holdout WHERE photo_sha=?", (sha,)
-                ).fetchone():
-                    db.execute(
-                        "INSERT INTO holdout(photo_sha,image,note,imported_at) VALUES (?,?,?,?)",
-                        (
-                            sha,
-                            str(record.get("image") or ""),
-                            str(record.get("reason") or ""),
-                            _now(),
-                        ),
-                    )
-                    added += 1
-                # Поздний импорт: пример, подтверждённый ДО появления реестра,
-                # мог сохраниться как обучающий. Реестр важнее: уже сохранённые
-                # примеры этого фото переводятся в holdout.
-                demoted += db.execute(
-                    "UPDATE examples SET split='holdout' WHERE photo_sha=? AND split<>'holdout'",
-                    (sha,),
-                ).rowcount
+        # Явная транзакция записи: импорт не может оставить реестр
+        # наполовину применённым, а параллельное подтверждение фото ждёт
+        # COMMIT и видит реестр целиком.
+        with closing(self.connect()) as db:
+            db.isolation_level = None
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                for record in records:
+                    if not isinstance(record, dict):
+                        raise ValueError("Запись holdout должна быть объектом")
+                    if str(record.get("split") or "").strip().lower() != "holdout":
+                        continue
+                    sha = _norm_sha(record.get("sha256"))
+                    if not db.execute(
+                        "SELECT 1 FROM holdout WHERE photo_sha=?", (sha,)
+                    ).fetchone():
+                        db.execute(
+                            "INSERT INTO holdout(photo_sha,image,note,imported_at) VALUES (?,?,?,?)",
+                            (
+                                sha,
+                                str(record.get("image") or ""),
+                                str(record.get("reason") or ""),
+                                _now(),
+                            ),
+                        )
+                        added += 1
+                    # Поздний импорт: пример, подтверждённый ДО появления реестра,
+                    # мог сохраниться как обучающий. Реестр важнее: уже сохранённые
+                    # примеры этого фото переводятся в holdout.
+                    demoted += db.execute(
+                        "UPDATE examples SET split='holdout' WHERE photo_sha=? AND split<>'holdout'",
+                        (sha,),
+                    ).rowcount
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
         self.audit(
             None,
             "holdout_imported",
@@ -549,38 +559,49 @@ class ModeStore:
         photo_sha = _sha256_bytes(photo_bytes)
         if report.photo_sha and report.photo_sha != photo_sha:
             raise ValueError("Фотография не совпадает с черновиком")
-        # Реестр отложенной выборки: фото из него не попадает в обучающие
-        # примеры даже при подтверждении владельцем. Просить train бесполезно:
-        # выборка определяется манифестом фотобазы, а не вызывающим кодом.
-        if self.is_holdout(photo_sha):
-            split = "holdout"
-        with closing(self.connect()) as db:
-            if db.execute(
-                "SELECT 1 FROM examples WHERE photo_sha=? AND report_date=?",
-                (photo_sha, report.report_date),
-            ).fetchone():
-                raise ValueError("Этот тестовый отчёт уже подтверждён — дубль не создаётся")
         path = self.photos_dir / (photo_sha + ".jpg")
         if not path.exists():
             path.write_bytes(photo_bytes)
         error_types = classify_errors(original, report) if original else []
         original_json = json.dumps(original.to_json() if original else {}, ensure_ascii=False)
         confirmed_json = json.dumps(report.to_json(), ensure_ascii=False)
-        with closing(self.connect()) as db, db:
+        # Проверка реестра и сохранение примера — одна транзакция записи
+        # (BEGIN IMMEDIATE). Параллельный import_holdout не может пройти между
+        # ними: он либо зафиксирован до начала транзакции и проверка его
+        # увидит, либо ждёт COMMIT и сам переводит сохранённый пример в
+        # holdout. Просить train бесполезно: выборка определяется манифестом
+        # фотобазы, а не вызывающим кодом.
+        with closing(self.connect()) as db:
+            db.isolation_level = None
+            db.execute("BEGIN IMMEDIATE")
             try:
+                if db.execute(
+                    "SELECT 1 FROM holdout WHERE photo_sha=?", (photo_sha,)
+                ).fetchone():
+                    split = "holdout"
+                if db.execute(
+                    "SELECT 1 FROM examples WHERE photo_sha=? AND report_date=?",
+                    (photo_sha, report.report_date),
+                ).fetchone():
+                    raise ValueError("Этот тестовый отчёт уже подтверждён — дубль не создаётся")
                 cursor = db.execute(
                     "INSERT INTO examples(photo_sha,photo_path,source_file,report_date,original_json,"
                     "confirmed_json,error_types,engine_version,split,confirmed_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (photo_sha, path.name, report.photo_path, report.report_date, original_json,
                      confirmed_json, json.dumps(error_types), report.engine_version, split, _now()),
                 )
+                example_id = cursor.lastrowid
+                db.execute(
+                    "INSERT INTO audit(user_id,action,detail,created_at) VALUES (?,?,?,?)",
+                    (user_id, "example_confirmed", f"id={example_id} date={report.report_date} split={split} errors={','.join(error_types)}", _now()),
+                )
+                db.commit()
             except sqlite3.IntegrityError as exc:
+                db.rollback()
                 raise ValueError("Этот тестовый отчёт уже подтверждён — дубль не создаётся") from exc
-            example_id = cursor.lastrowid
-            db.execute(
-                "INSERT INTO audit(user_id,action,detail,created_at) VALUES (?,?,?,?)",
-                (user_id, "example_confirmed", f"id={example_id} date={report.report_date} split={split} errors={','.join(error_types)}", _now()),
-            )
+            except BaseException:
+                db.rollback()
+                raise
         return example_id
 
     def examples(self, split: str | None = None) -> list[dict[str, Any]]:
@@ -599,8 +620,23 @@ class ModeStore:
             return result
 
     def few_shot(self, limit: int = 3) -> list[dict[str, Any]]:
-        """Только подтверждённые обучающие примеры; holdout исключён."""
-        return self.examples("train")[-limit:]
+        """Только подтверждённые обучающие примеры; holdout исключён.
+
+        Реестр исключается в самом запросе, а не только через split: пример,
+        сохранённый прежней версией кода или параллельным процессом до
+        импорта реестра, не должен попасть в подсказку даже с меткой train.
+        """
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                "SELECT * FROM examples WHERE split='train' AND photo_sha NOT IN "
+                "(SELECT photo_sha FROM holdout) ORDER BY id"
+            ).fetchall()
+        result = []
+        for row in rows[-limit:]:
+            item = dict(row)
+            item["error_types"] = json.loads(item["error_types"])
+            result.append(item)
+        return result
 
     def stats(self) -> dict[str, Any]:
         with closing(self.connect()) as db:

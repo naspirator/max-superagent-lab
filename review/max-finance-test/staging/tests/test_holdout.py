@@ -165,3 +165,61 @@ def test_lost_holdout_table_in_schema_2_is_damage_not_migration(tmp_path):
         assert db.execute(
             "SELECT COUNT(*) FROM audit WHERE action='schema_migrated'"
         ).fetchone()[0] == 0
+
+
+def test_few_shot_excludes_registered_holdout_even_with_train_label(store):
+    """Пример с меткой train, чей SHA есть в реестре, не попадает в подсказку."""
+    photo = b"legacy-train-photo"
+    store.import_holdout([holdout_record("legacy.jpg", photo)])
+    with store.connect() as db, db:
+        db.execute(
+            "INSERT INTO examples(photo_sha,photo_path,source_file,report_date,original_json,"
+            "confirmed_json,error_types,engine_version,split,confirmed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,'2026-11-27T10:00:00+03:00')",
+            (sha(photo), "legacy.jpg", "", "2026-11-27", "{}", "{}", "[]", "test-ocr-1.0", "train"),
+        )
+    assert len(store.examples("train")) == 1
+    assert store.few_shot() == []
+
+
+def test_confirmation_blocks_until_holdout_import_commits(store):
+    """Подтверждение и импорт сериализуются: фото не уходит в train."""
+    import threading
+
+    photo = b"race-photo"
+    path = store.input_dir / "race.jpg"
+    path.write_bytes(photo)
+    started = threading.Event()
+    release = threading.Event()
+    errors = []
+
+    def importer():
+        try:
+            with store.connect() as db:
+                db.isolation_level = None
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    "INSERT INTO holdout(photo_sha,image,note,imported_at) VALUES (?,?,?,?)",
+                    (sha(photo), "race.jpg", "", "2026-11-27T10:00:00+03:00"),
+                )
+                started.set()
+                release.wait(10)
+                db.commit()
+        except Exception as exc:  # pragma: no cover - диагностика
+            errors.append(exc)
+
+    thread = threading.Thread(target=importer)
+    thread.start()
+    assert started.wait(10)
+    timer = threading.Timer(0.3, release.set)
+    timer.start()
+    try:
+        store.record_confirmed(report_with_photo(path), None, photo, 1, "train")
+    finally:
+        release.set()
+        timer.cancel()
+        thread.join(10)
+    assert not errors
+    assert not [item for item in store.examples() if item["split"] == "train"]
+    assert [item["split"] for item in store.examples()] == ["holdout"]
+    assert store.few_shot() == []

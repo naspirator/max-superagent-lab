@@ -8,6 +8,10 @@ INSTALLER="$(cd "$(dirname "$0")/.." && pwd)/install-test-mode.sh"
 BASE=$(mktemp -d)
 trap 'rm -rf "$BASE"' EXIT
 export LC_ALL=C.UTF-8
+# Установщик запускается с временным HOME, поэтому user-site исходного
+# пользователя (где в проверочном окружении лежит python-dotenv) передаётся
+# явно: настоящий venv бота содержит пакет сам, здесь его заменяет python3.
+USER_SITE=$(python3 -c 'import site; print(site.getusersitepackages())')
 
 BIN="$BASE/bin"
 HOME_DIR="$BASE/home"
@@ -59,6 +63,20 @@ case "$1" in
                     echo "run: $2: (pid $pid) 1s"
                 fi
                 ;;
+            post_status_fail)
+                if [ "$state" = "post_fail" ]; then
+                    echo "sv: unable to connect to service" >&2
+                    exit 2
+                fi
+                echo "run: $2: (pid $pid) 1s"
+                ;;
+            post_no_pid)
+                if [ "$state" = "no_pid" ]; then
+                    echo "run: $2: 1s"
+                else
+                    echo "run: $2: (pid $pid) 1s"
+                fi
+                ;;
             *)
                 if [ "$state" = "down" ]; then
                     echo "down: $2: 1s, normally up"
@@ -69,11 +87,18 @@ case "$1" in
         esac
         ;;
     restart)
+        if [ -f "${HOLDOUT_MARKER:-/nonexistent}/holdout.txt" ]; then
+            echo "holdout_at_restart=yes" >> "${SV_LOG:-/dev/null}"
+        else
+            echo "holdout_at_restart=no" >> "${SV_LOG:-/dev/null}"
+        fi
         case "$mode" in
             restart_fail) echo "restart failed" >&2; exit 1 ;;
             restart_stuck) echo "restart noop" ;;
             restart_down) echo down > "$state_dir/state" ;;
             crash) echo crash > "$state_dir/state" ;;
+            post_status_fail) echo post_fail > "$state_dir/state"; echo $((pid + 1)) > "$state_dir/pid" ;;
+            post_no_pid) echo no_pid > "$state_dir/state"; echo $((pid + 1)) > "$state_dir/pid" ;;
             *) echo run > "$state_dir/state"; echo $((pid + 1)) > "$state_dir/pid" ;;
         esac
         ;;
@@ -124,6 +149,17 @@ class ModeStore:
         if not path.is_file():
             return []
         return [{"photo_sha": item} for item in path.read_text().split()]
+
+    def examples(self, split=None):
+        return []
+PY
+    cat > "$SRC/maxfinance_test/integration.py" <<'PY'
+import os
+import pathlib
+
+
+def test_store_root(base):
+    return pathlib.Path(os.environ.get("FINANCE_TEST_DIR", str(pathlib.Path(base) / "test-mode"))).resolve()
 PY
     cat > "$SRC/manifest.json" <<'JSON'
 {"records": [{"image": "20261126_210217.jpg", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "split": "holdout"}]}
@@ -146,6 +182,7 @@ run_installer() {
     HOME="$HOME_DIR" SOURCE="$SRC" PROJECT="$target" SV_MODE="$svmode" \
     MANIFEST="$manifest" SV_BIN="$BIN/sv" SERVICE_DIR="$SVC" SERVICE=max-finance PATH="$BIN:$PATH" \
     SV_STATE="$STATE" SV_LOG="$BASE/sv.log" \
+    HOLDOUT_MARKER="${HOLDOUT_MARKER:-$target/test-mode}" PYTHONPATH="$USER_SITE" \
     sh "$INSTALLER"
 }
 
@@ -173,7 +210,11 @@ ls "$HOME_DIR"/max-server/transfer/pre-install-*.tar.gz >/dev/null
 echo "$OUT" | grep -q "INSTALLED" || exit 1
 echo "$OUT" | grep -q "HOLDOUT_IMPORT added 1 registry 1" || { echo "$OUT"; exit 1; }
 assert_file_contains "$PROJ/test-mode/holdout.txt" "aaaaaaaa"
-echo "PASS: установка заменила код, БД не тронута, реестр holdout импортирован"
+echo "$OUT" | grep -q "root $PROJ/test-mode" || { echo "$OUT"; exit 1; }
+grep -q "holdout_at_restart=yes" "$BASE/sv.log" || {
+    echo "FAIL: реестр holdout импортирован не до перезапуска"; cat "$BASE/sv.log"; exit 1
+}
+echo "PASS: установка заменила код, БД не тронута, реестр holdout импортирован до перезапуска"
 
 echo "=== 2. Служба не работает до установки — установка не начата ==="
 make_project
@@ -336,5 +377,52 @@ echo "$OUT" | grep -q "ОТКАТ" || { echo "$OUT"; exit 1; }
 echo "$OUT" | grep -q "реестр отложенной выборки не импортирован" || { echo "$OUT"; exit 1; }
 assert_file_contains "$PROJ/bot.py" "OLD BOT"
 echo "PASS: пустой реестр holdout откатывает установку (rc=$RC)"
+
+echo "=== 14. sv status с ошибкой после перезапуска — откат ==="
+make_project
+make_source
+reset_sv
+set +e
+OUT=$(OWNER_APPROVED=1 run_installer "$PROJ" post_status_fail 2>&1)
+RC=$?
+set -e
+[ "$RC" -eq 4 ] || { echo "unexpected rc=$RC"; echo "$OUT"; exit 1; }
+assert_no_installed "$OUT"
+echo "$OUT" | grep -q "не подтвердила запуск" || { echo "$OUT"; exit 1; }
+echo "$OUT" | grep -q "rc=2" || { echo "$OUT"; exit 1; }
+assert_file_contains "$PROJ/bot.py" "OLD BOT"
+assert_file_contains "$PROJ/finance.db" "WORK-DB"
+echo "PASS: rc!=0 после перезапуска не принимается за успех (rc=$RC)"
+
+echo "=== 15. sv status без PID после перезапуска — откат ==="
+make_project
+make_source
+reset_sv
+set +e
+OUT=$(OWNER_APPROVED=1 run_installer "$PROJ" post_no_pid 2>&1)
+RC=$?
+set -e
+[ "$RC" -eq 4 ] || { echo "unexpected rc=$RC"; echo "$OUT"; exit 1; }
+assert_no_installed "$OUT"
+echo "$OUT" | grep -q "не подтвердила запуск" || { echo "$OUT"; exit 1; }
+echo "$OUT" | grep -q "pid=неизвестно" || { echo "$OUT"; exit 1; }
+assert_file_contains "$PROJ/bot.py" "OLD BOT"
+echo "PASS: вывод run: без PID не считается запуском (rc=$RC)"
+
+echo "=== 16. FINANCE_TEST_DIR из .env бота определяет хранилище ==="
+make_project
+make_source
+reset_sv
+printf 'FINANCE_TEST_DIR=%s/custom-store\n' "$BASE" > "$PROJ/.env"
+export HOLDOUT_MARKER="$BASE/custom-store"
+OUT=$(OWNER_APPROVED=1 run_installer 2>&1) || { echo "$OUT"; exit 1; }
+unset HOLDOUT_MARKER
+echo "$OUT" | grep -q "root $BASE/custom-store" || { echo "$OUT"; exit 1; }
+[ -f "$BASE/custom-store/holdout.txt" ] || { echo "FAIL: реестр не в хранилище из .env"; exit 1; }
+if [ -f "$PROJ/test-mode/holdout.txt" ]; then
+    echo "FAIL: реестр импортирован в хранилище по умолчанию вместо .env"; exit 1
+fi
+grep -q "holdout_at_restart=yes" "$BASE/sv.log" || { echo "FAIL: импорт не до перезапуска"; exit 1; }
+echo "PASS: хранилище взято из .env бота, импорт до перезапуска"
 
 echo "ALL INSTALLER SIMULATION CHECKS PASSED"

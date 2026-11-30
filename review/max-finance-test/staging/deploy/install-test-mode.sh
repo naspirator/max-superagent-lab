@@ -13,6 +13,11 @@
 # Без него установка не начинается: иначе фото отложенной выборки могло бы
 # стать обучающим примером.
 #
+# Порядок: снимок → замена файлов → импорт реестра holdout → перезапуск.
+# Реестр импортируется ДО перезапуска: новый код не должен принимать
+# подтверждения, пока отложенная выборка не защищена. Хранилище берётся из
+# .env бота (FINANCE_TEST_DIR) через ту же функцию, что и в bot.py.
+#
 # Без OWNER_APPROVED=1 скрипт только проверяет пакет и ничего не меняет.
 # Установка выполняется только после явного согласования владельца.
 set -eu
@@ -26,7 +31,6 @@ SV_BIN="${SV_BIN:-$PREFIX_DIR/bin/sv}"
 SERVICE_DIR="${SERVICE_DIR:-$PREFIX_DIR/var/service/$SERVICE}"
 PYTHON="$PROJECT/.venv/bin/python"
 MANIFEST="${MANIFEST:-$SOURCE/manifest.json}"
-TEST_ROOT="${TEST_ROOT:-${FINANCE_TEST_DIR:-$PROJECT/test-mode}}"
 
 [ -d "$SOURCE/maxfinance_test" ] || { echo "Нет пакета: $SOURCE"; exit 2; }
 [ -f "$SOURCE/bot.py" ] || { echo "Нет bot.py в пакете"; exit 2; }
@@ -67,33 +71,43 @@ if [ ! -f "$MANIFEST" ]; then
     exit 2
 fi
 
+# Единое чтение состояния службы. Доверять можно только комбинации:
+# rc=0, вывод начинается с run: и PID извлечён. Любой другой результат —
+# «состояние не подтверждено», а не «вероятно, работает».
+read_status() {
+    label="$1"
+    if STATUS_TEXT=$("$SV_BIN" status "$SERVICE_DIR" 2>&1); then
+        STATUS_RC=0
+    else
+        STATUS_RC=$?
+    fi
+    echo "$STATUS_TEXT"
+    STATUS_PID=$(printf '%s\n' "$STATUS_TEXT" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\1/p' | head -n 1)
+    case "$STATUS_TEXT" in
+        run:*) STATUS_RUN=1 ;;
+        *) STATUS_RUN=0 ;;
+    esac
+}
+
 echo "=== Исходное состояние службы $SERVICE ==="
 # PID до установки — доказательство того, что после sv restart работает
 # ДРУГОЙ процесс. Если состояние службы определить нельзя, установка не
 # начинается: иначе старый процесс можно принять за новый.
-if STATUS0=$("$SV_BIN" status "$SERVICE_DIR" 2>&1); then
-    RC0=0
-else
-    RC0=$?
-fi
-echo "$STATUS0"
-case "$STATUS0" in
-    run:*) ;;
-    *)
-        echo "ОШИБКА: служба $SERVICE не работает (sv status rc=$RC0). Установка не начата."
-        echo "Нужен работающий бот: иначе нельзя доказать, что после перезапуска запущен новый код."
-        exit 2
-        ;;
-esac
-if [ "$RC0" -ne 0 ]; then
-    echo "ОШИБКА: sv status вернул ошибку (rc=$RC0). Установка не начата."
+read_status initial
+if [ "$STATUS_RUN" -ne 1 ]; then
+    echo "ОШИБКА: служба $SERVICE не работает (sv status rc=$STATUS_RC). Установка не начата."
+    echo "Нужен работающий бот: иначе нельзя доказать, что после перезапуска запущен новый код."
     exit 2
 fi
-PID0=$(printf '%s\n' "$STATUS0" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\1/p' | head -n 1)
-if [ -z "$PID0" ]; then
+if [ "$STATUS_RC" -ne 0 ]; then
+    echo "ОШИБКА: sv status вернул ошибку (rc=$STATUS_RC). Установка не начата."
+    exit 2
+fi
+if [ -z "$STATUS_PID" ]; then
     echo "ОШИБКА: не удалось определить PID службы $SERVICE из sv status. Установка не начата."
     exit 2
 fi
+PID0=$STATUS_PID
 echo "PID0=$PID0"
 
 STAMP=$(date +%Y%m%d-%H%M%S)
@@ -192,19 +206,78 @@ then
     exit 3
 fi
 
+echo "=== Импорт реестра отложенной выборки ==="
+# Импорт выполняется ДО перезапуска: новый код не должен начать принимать
+# подтверждения, пока реестр не импортирован. Хранилище вычисляет та же
+# функция maxfinance_test.integration.test_store_root, что и в bot.py, после
+# загрузки .env бота. Проверяется не факт вызова, а покрытие реестра: каждый
+# SHA-256 из манифеста присутствует в holdout и отсутствует в train.
+if ! proot-distro login ubuntu -- sh -s "$PROJECT" "$MANIFEST" "$PYTHON" <<'INNER_HOLDOUT'
+set -eu
+project="$1"
+manifest="$2"
+python="$3"
+[ -f "$manifest" ] || { echo "Нет манифеста фотобазы: $manifest"; exit 2; }
+cd "$project"
+"$python" - "$project" "$manifest" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+project = Path(sys.argv[1]).resolve()
+manifest = Path(sys.argv[2])
+sys.path.insert(0, str(project))
+
+# .env загружается так же, как в bot.py: без override, до чтения переменных.
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    print("HOLDOUT_NO_DOTENV")
+    raise SystemExit(2)
+load_dotenv(project / ".env")
+
+from maxfinance_test.integration import test_store_root
+from maxfinance_test.store import ModeStore
+
+records = json.loads(manifest.read_text(encoding="utf-8")).get("records", [])
+wanted = sorted({
+    str(record.get("sha256") or "").strip().lower()
+    for record in records
+    if isinstance(record, dict) and str(record.get("split") or "").strip().lower() == "holdout"
+})
+if not wanted:
+    print("HOLDOUT_MANIFEST_EMPTY")
+    raise SystemExit(2)
+
+store = ModeStore(test_store_root(project))
+store.initialize()
+added = store.import_holdout(records, source=manifest.name)
+registry = {item["photo_sha"] for item in store.holdout_photos()}
+train = {item["photo_sha"] for item in store.examples("train")}
+missing = [sha for sha in wanted if sha not in registry]
+leaks = [sha for sha in wanted if sha in train]
+print("HOLDOUT_IMPORT added", added, "registry", len(registry), "root", store.root)
+if missing:
+    print("HOLDOUT_MISSING", len(missing))
+    raise SystemExit(2)
+if leaks:
+    print("HOLDOUT_TRAIN_LEAK", len(leaks))
+    raise SystemExit(2)
+PY
+INNER_HOLDOUT
+then
+    echo "ОШИБКА: реестр отложенной выборки не импортирован или не покрывает манифест. Выполняю откат кода."
+    rollback
+    exit 4
+fi
+
 echo "=== Перезапуск службы ==="
 # Служба могла перезапуститься за время установки: тогда базовый PID уже не
 # тот, и проверка «PID сменился» ничего не доказывает. Перед перезапуском
-# состояние сверяется с исходным.
-if STATUS_PRE=$("$SV_BIN" status "$SERVICE_DIR" 2>&1); then
-    RC_PRE=0
-else
-    RC_PRE=$?
-fi
-echo "$STATUS_PRE"
-PID_PRE=$(printf '%s\n' "$STATUS_PRE" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\1/p' | head -n 1)
-if [ "$RC_PRE" -ne 0 ] || [ "$PID_PRE" != "$PID0" ]; then
-    echo "ОШИБКА: состояние службы изменилось во время установки (было pid $PID0, стало ${PID_PRE:-неизвестно}, rc=$RC_PRE). Выполняю откат кода."
+# состояние сверяется с исходным полностью: run:, rc=0 и тот же PID.
+read_status pre_restart
+if [ "$STATUS_RC" -ne 0 ] || [ "$STATUS_RUN" -ne 1 ] || [ -z "$STATUS_PID" ] || [ "$STATUS_PID" != "$PID0" ]; then
+    echo "ОШИБКА: состояние службы изменилось во время установки (было pid $PID0, стало ${STATUS_PID:-неизвестно}, run=$STATUS_RUN, rc=$STATUS_RC). Выполняю откат кода."
     rollback
     exit 4
 fi
@@ -214,69 +287,27 @@ if ! "$SV_BIN" restart "$SERVICE_DIR"; then
     exit 4
 fi
 sleep 6
-STATUS1=$("$SV_BIN" status "$SERVICE_DIR" 2>&1 || true)
-echo "$STATUS1"
-case "$STATUS1" in
-    run:*) ;;
-    *)
-        echo "ОШИБКА: служба $SERVICE не запустилась. Выполняю откат кода."
-        rollback
-        exit 4
-        ;;
-esac
-PID1=$(printf '%s\n' "$STATUS1" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\1/p' | head -n 1)
-if [ -z "$PID1" ]; then
-    echo "ОШИБКА: не удалось определить PID службы $SERVICE. Выполняю откат кода."
+read_status after_restart_1
+if [ "$STATUS_RC" -ne 0 ] || [ "$STATUS_RUN" -ne 1 ] || [ -z "$STATUS_PID" ]; then
+    echo "ОШИБКА: служба $SERVICE не подтвердила запуск (run=$STATUS_RUN, pid=${STATUS_PID:-неизвестно}, rc=$STATUS_RC). Выполняю откат кода."
     rollback
     exit 4
 fi
+PID1=$STATUS_PID
 if [ "$PID1" = "$PID0" ]; then
     echo "ОШИБКА: служба $SERVICE работает прежним процессом (pid $PID1): новый код не запущен. Выполняю откат кода."
     rollback
     exit 4
 fi
 sleep 4
-STATUS2=$("$SV_BIN" status "$SERVICE_DIR" 2>&1 || true)
-echo "$STATUS2"
-PID2=$(printf '%s\n' "$STATUS2" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\1/p' | head -n 1)
-if [ "$PID1" != "$PID2" ]; then
-    echo "ОШИБКА: служба $SERVICE перезапускается (crash-loop). Выполняю откат кода."
+read_status after_restart_2
+if [ "$STATUS_RC" -ne 0 ] || [ "$STATUS_RUN" -ne 1 ] || [ -z "$STATUS_PID" ]; then
+    echo "ОШИБКА: служба $SERVICE не подтвердила устойчивый запуск (run=$STATUS_RUN, pid=${STATUS_PID:-неизвестно}, rc=$STATUS_RC). Выполняю откат кода."
     rollback
     exit 4
 fi
-
-echo "=== Импорт реестра отложенной выборки ==="
-# Реестр holdout обязателен при установке: без него подтверждённое фото
-# отложенной выборки стало бы обучающим примером. Импорт выполняется на уже
-# установленном коде и до объявления INSTALLED; при сбое код откатывается.
-if ! proot-distro login ubuntu -- sh -s "$PROJECT" "$MANIFEST" "$TEST_ROOT" "$PYTHON" <<'INNER_HOLDOUT'
-set -eu
-project="$1"
-manifest="$2"
-root="$3"
-python="$4"
-[ -f "$manifest" ] || { echo "Нет манифеста фотобазы: $manifest"; exit 2; }
-cd "$project"
-"$python" - "$manifest" "$root" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-sys.path.insert(0, ".")
-from maxfinance_test.store import ModeStore
-
-manifest = Path(sys.argv[1])
-records = json.loads(manifest.read_text(encoding="utf-8")).get("records", [])
-store = ModeStore(sys.argv[2])
-store.initialize()
-added = store.import_holdout(records, source=manifest.name)
-registry = store.holdout_photos()
-print("HOLDOUT_IMPORT added", added, "registry", len(registry))
-raise SystemExit(0 if registry else 2)
-PY
-INNER_HOLDOUT
-then
-    echo "ОШИБКА: реестр отложенной выборки не импортирован. Выполняю откат кода."
+if [ "$PID1" != "$STATUS_PID" ]; then
+    echo "ОШИБКА: служба $SERVICE перезапускается (crash-loop). Выполняю откат кода."
     rollback
     exit 4
 fi
