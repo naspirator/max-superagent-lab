@@ -36,13 +36,18 @@ chmod +x "$BIN/proot-distro"
 # sv с состоянием: PID меняется только при реальном перезапуске. Режимы
 # SV_MODE позволяют проверить, что установщик не верит одному лишь «run:»,
 # умеет отличать недоступный status и падение службы после перезапуска.
+# Команды down/up моделируют runit: down отключает автозапуск (want=down),
+# up запускает службу заново. Лог фиксирует, какой код был на месте в момент
+# остановки и существует ли реестр holdout в момент запуска.
 cat > "$BIN/sv" <<'STUB'
 #!/bin/sh
-echo "sv $*" >> "${SV_LOG:-/dev/null}"
+log="${SV_LOG:-/dev/null}"
+echo "sv $*" >> "$log"
 state_dir="${SV_STATE:?}"
 mode="${SV_MODE:-run}"
 pid=$(cat "$state_dir/pid" 2>/dev/null || echo 100)
 state=$(cat "$state_dir/state" 2>/dev/null || echo run)
+set_want() { echo "$1" > "$state_dir/want"; }
 case "$1" in
     status)
         case "$mode" in
@@ -54,6 +59,12 @@ case "$1" in
                 echo "down: $2: 1s, normally up"
                 exit 1
                 ;;
+        esac
+        if [ "$state" = "down" ]; then
+            echo "down: $2: 1s, normally up"
+            exit 1
+        fi
+        case "$mode" in
             crash)
                 if [ "$state" = "crash" ]; then
                     n=$(( $(cat "$state_dir/crash" 2>/dev/null || echo 0) + 1 ))
@@ -78,20 +89,56 @@ case "$1" in
                 fi
                 ;;
             *)
-                if [ "$state" = "down" ]; then
-                    echo "down: $2: 1s, normally up"
-                    exit 1
-                fi
                 echo "run: $2: (pid $pid) 1s"
                 ;;
         esac
         ;;
+    down)
+        if [ "$mode" = "down_fail" ]; then
+            echo "sv: cannot stop service" >&2
+            exit 1
+        fi
+        if [ -f "${SV_PROJECT:-/nonexistent}/bot.py" ] \
+           && grep -q "NEW BOT" "${SV_PROJECT}/bot.py" 2>/dev/null; then
+            echo "down_bot=new" >> "$log"
+        else
+            echo "down_bot=old" >> "$log"
+        fi
+        if [ "$mode" = "down_stuck" ]; then
+            # down вернул успех, но процесс продолжает работать: установщик
+            # обязан это заметить и не менять файлы.
+            exit 0
+        fi
+        set_want down
+        echo down > "$state_dir/state"
+        ;;
+    up)
+        if [ "$mode" = "up_fail" ]; then
+            echo "sv: cannot start service" >&2
+            exit 1
+        fi
+        if [ -f "${HOLDOUT_MARKER:-/nonexistent}/holdout.txt" ]; then
+            echo "holdout_at_start=yes" >> "$log"
+        else
+            echo "holdout_at_start=no" >> "$log"
+        fi
+        set_want up
+        case "$mode" in
+            up_stuck) echo run > "$state_dir/state" ;;
+            restart_down) echo down > "$state_dir/state"; echo $((pid + 1)) > "$state_dir/pid" ;;
+            crash) echo crash > "$state_dir/state"; echo $((pid + 1)) > "$state_dir/pid" ;;
+            post_status_fail) echo post_fail > "$state_dir/state"; echo $((pid + 1)) > "$state_dir/pid" ;;
+            post_no_pid) echo no_pid > "$state_dir/state"; echo $((pid + 1)) > "$state_dir/pid" ;;
+            *) echo run > "$state_dir/state"; echo $((pid + 1)) > "$state_dir/pid" ;;
+        esac
+        ;;
     restart)
         if [ -f "${HOLDOUT_MARKER:-/nonexistent}/holdout.txt" ]; then
-            echo "holdout_at_restart=yes" >> "${SV_LOG:-/dev/null}"
+            echo "holdout_at_restart=yes" >> "$log"
         else
-            echo "holdout_at_restart=no" >> "${SV_LOG:-/dev/null}"
+            echo "holdout_at_restart=no" >> "$log"
         fi
+        set_want up
         case "$mode" in
             restart_fail) echo "restart failed" >&2; exit 1 ;;
             restart_stuck) echo "restart noop" ;;
@@ -128,7 +175,9 @@ VALUE = "new"
 from .store import ModeStore
 PY
     cat > "$SRC/maxfinance_test/store.py" <<'PY'
+import os
 import pathlib
+import time
 
 
 class ModeStore:
@@ -140,6 +189,12 @@ class ModeStore:
         (self.root / "installed").write_text("1")
 
     def import_holdout(self, records, source=""):
+        # Искусственная задержка делает окно между заменой кода и импортом
+        # реестра широким: этого достаточно, чтобы эмулятор runit успел
+        # автоматически поднять службу, если она не была остановлена.
+        delay = os.environ.get("HOLDOUT_SLEEP_MS")
+        if delay:
+            time.sleep(int(delay) / 1000.0)
         shas = [r["sha256"] for r in records if r.get("split") == "holdout"]
         (self.root / "holdout.txt").write_text("\n".join(shas))
         return len(shas)
@@ -171,7 +226,8 @@ reset_sv() {
     mkdir -p "$STATE"
     echo 100 > "$STATE/pid"
     echo run > "$STATE/state"
-    rm -f "$STATE/crash"
+    echo up > "$STATE/want"
+    rm -f "$STATE/crash" "$STATE/watched" "$STATE/stop_watch"
     rm -f "$BASE/sv.log"
 }
 
@@ -181,7 +237,7 @@ run_installer() {
     manifest="${3:-$SRC/manifest.json}"
     HOME="$HOME_DIR" SOURCE="$SRC" PROJECT="$target" SV_MODE="$svmode" \
     MANIFEST="$manifest" SV_BIN="$BIN/sv" SERVICE_DIR="$SVC" SERVICE=max-finance PATH="$BIN:$PATH" \
-    SV_STATE="$STATE" SV_LOG="$BASE/sv.log" \
+    SV_STATE="$STATE" SV_LOG="$BASE/sv.log" SV_PROJECT="$target" \
     HOLDOUT_MARKER="${HOLDOUT_MARKER:-$target/test-mode}" PYTHONPATH="$USER_SITE" \
     sh "$INSTALLER"
 }
@@ -211,10 +267,16 @@ echo "$OUT" | grep -q "INSTALLED" || exit 1
 echo "$OUT" | grep -q "HOLDOUT_IMPORT added 1 registry 1" || { echo "$OUT"; exit 1; }
 assert_file_contains "$PROJ/test-mode/holdout.txt" "aaaaaaaa"
 echo "$OUT" | grep -q "root $PROJ/test-mode" || { echo "$OUT"; exit 1; }
-grep -q "holdout_at_restart=yes" "$BASE/sv.log" || {
-    echo "FAIL: реестр holdout импортирован не до перезапуска"; cat "$BASE/sv.log"; exit 1
+grep -q "holdout_at_start=yes" "$BASE/sv.log" || {
+    echo "FAIL: служба запущена не после импорта реестра holdout"; cat "$BASE/sv.log"; exit 1
 }
-echo "PASS: установка заменила код, БД не тронута, реестр holdout импортирован до перезапуска"
+if grep -q "holdout_at_start=no" "$BASE/sv.log"; then
+    echo "FAIL: запуск до импорта реестра"; cat "$BASE/sv.log"; exit 1
+fi
+grep -q "down_bot=old" "$BASE/sv.log" || {
+    echo "FAIL: служба не была остановлена до замены кода"; cat "$BASE/sv.log"; exit 1
+}
+echo "PASS: служба остановлена до замены, реестр holdout импортирован до запуска, БД не тронута"
 
 echo "=== 2. Служба не работает до установки — установка не начата ==="
 make_project
@@ -303,27 +365,27 @@ set -e
 assert_file_contains "$PROJ/bot.py" "OLD BOT"
 echo "PASS: отсутствие sv отклонено до изменений"
 
-echo "=== 9. sv restart вернул ошибку — откат, INSTALLED не печатается ==="
+echo "=== 9. sv up вернул ошибку — откат, INSTALLED не печатается ==="
 make_project
 make_source
 reset_sv
 set +e
-OUT=$(OWNER_APPROVED=1 run_installer "$PROJ" restart_fail 2>&1)
+OUT=$(OWNER_APPROVED=1 run_installer "$PROJ" up_fail 2>&1)
 RC=$?
 set -e
 [ "$RC" -eq 4 ] || { echo "unexpected rc=$RC"; echo "$OUT"; exit 1; }
 assert_no_installed "$OUT"
-echo "$OUT" | grep -q "sv restart вернул ошибку" || { echo "$OUT"; exit 1; }
+echo "$OUT" | grep -q "sv up вернул ошибку" || { echo "$OUT"; exit 1; }
 assert_file_contains "$PROJ/bot.py" "OLD BOT"
 assert_file_contains "$PROJ/finance.db" "WORK-DB"
-echo "PASS: ошибка restart ведёт к откату (rc=$RC)"
+echo "PASS: ошибка запуска ведёт к откату (rc=$RC)"
 
-echo "=== 10. sv restart «успешен», но работает прежний процесс — откат ==="
+echo "=== 10. sv up «успешен», но работает прежний процесс — откат ==="
 make_project
 make_source
 reset_sv
 set +e
-OUT=$(OWNER_APPROVED=1 run_installer "$PROJ" restart_stuck 2>&1)
+OUT=$(OWNER_APPROVED=1 run_installer "$PROJ" up_stuck 2>&1)
 RC=$?
 set -e
 [ "$RC" -eq 4 ] || { echo "unexpected rc=$RC"; echo "$OUT"; exit 1; }
@@ -422,7 +484,89 @@ echo "$OUT" | grep -q "root $BASE/custom-store" || { echo "$OUT"; exit 1; }
 if [ -f "$PROJ/test-mode/holdout.txt" ]; then
     echo "FAIL: реестр импортирован в хранилище по умолчанию вместо .env"; exit 1
 fi
-grep -q "holdout_at_restart=yes" "$BASE/sv.log" || { echo "FAIL: импорт не до перезапуска"; exit 1; }
-echo "PASS: хранилище взято из .env бота, импорт до перезапуска"
+grep -q "holdout_at_start=yes" "$BASE/sv.log" || { echo "FAIL: импорт не до запуска"; exit 1; }
+echo "PASS: хранилище взято из .env бота, импорт до запуска"
+
+echo "=== 17. Автозапуск runit в окне между заменой кода и импортом holdout ==="
+# Контрпример из ревью: служба заменяется работающей, старый процесс падает
+# сразу после замены bot.py, и runit автоматически поднимает НОВЫЙ код до
+# импорта реестра. Эмулятор runit делает это немедленно, как только видит
+# новый bot.py, если служба не была остановлена через sv down.
+# HOLDOUT_SLEEP_MS расширяет окно импорта, чтобы событие было детерминированным.
+make_project
+make_source
+reset_sv
+export HOLDOUT_SLEEP_MS=1500
+cat > "$BASE/watch.sh" <<'WATCH'
+#!/bin/sh
+state="$1"; proj="$2"; marker="$3"; log="$4"
+while [ ! -f "$state/stop_watch" ]; do
+    if [ "$(cat "$state/want" 2>/dev/null)" = "up" ] \
+       && [ -f "$proj/bot.py" ] \
+       && grep -q "NEW BOT" "$proj/bot.py" 2>/dev/null \
+       && [ ! -f "$marker/holdout.txt" ] \
+       && [ ! -f "$state/watched" ]; then
+        : > "$state/watched"
+        echo "auto_start_before_registry=yes" >> "$log"
+        echo run > "$state/state"
+        echo $(( $(cat "$state/pid") + 1 )) > "$state/pid"
+    fi
+    sleep 0.05
+done
+WATCH
+chmod +x "$BASE/watch.sh"
+sh "$BASE/watch.sh" "$STATE" "$PROJ" "$PROJ/test-mode" "$BASE/sv.log" &
+WATCH_PID=$!
+OUT=$(OWNER_APPROVED=1 run_installer 2>&1 || true)
+touch "$STATE/stop_watch"
+wait "$WATCH_PID" 2>/dev/null || true
+unset HOLDOUT_SLEEP_MS
+if grep -q "auto_start_before_registry=yes" "$BASE/sv.log"; then
+    echo "FAIL: runit поднял новый код до импорта реестра holdout"; cat "$BASE/sv.log"; exit 1
+fi
+grep -q "down_bot=old" "$BASE/sv.log" || {
+    echo "FAIL: код заменён при работающей службе"; cat "$BASE/sv.log"; exit 1
+}
+echo "$OUT" | grep -q "INSTALLED" || { echo "$OUT"; exit 1; }
+assert_file_contains "$PROJ/bot.py" "NEW BOT"
+[ -f "$PROJ/test-mode/holdout.txt" ] || { echo "FAIL: реестр не импортирован"; exit 1; }
+echo "PASS: служба остановлена до замены, в окне импорта новый код не запускался"
+
+echo "=== 18. sv down вернул ошибку — файлы не изменены ==="
+make_project
+make_source
+reset_sv
+set +e
+OUT=$(OWNER_APPROVED=1 run_installer "$PROJ" down_fail 2>&1)
+RC=$?
+set -e
+[ "$RC" -eq 2 ] || { echo "unexpected rc=$RC"; echo "$OUT"; exit 1; }
+assert_no_installed "$OUT"
+echo "$OUT" | grep -q "sv down вернул ошибку" || { echo "$OUT"; exit 1; }
+assert_file_contains "$PROJ/bot.py" "OLD BOT"
+if grep -q "holdout_at_start" "$BASE/sv.log"; then
+    echo "FAIL: была попытка запуска службы"; cat "$BASE/sv.log"; exit 1
+fi
+echo "PASS: неудачная остановка блокирует установку до изменений (rc=$RC)"
+
+echo "=== 19. Остановка не подтверждена — установка не начата ==="
+# sv down вернул 0, но служба продолжает работать. Установщик обязан
+# опираться на подтверждённое состояние, а не на код возврата.
+make_project
+make_source
+reset_sv
+set +e
+OUT=$(OWNER_APPROVED=1 run_installer "$PROJ" down_stuck 2>&1)
+RC=$?
+set -e
+[ "$RC" -eq 2 ] || { echo "unexpected rc=$RC"; echo "$OUT"; exit 1; }
+assert_no_installed "$OUT"
+echo "$OUT" | grep -q "не подтвердила остановку" || { echo "$OUT"; exit 1; }
+assert_file_contains "$PROJ/bot.py" "OLD BOT"
+assert_file_contains "$PROJ/maxfinance_test/__init__.py" 'VALUE = "old"'
+if grep -q "holdout_at_start" "$BASE/sv.log"; then
+    echo "FAIL: служба запускалась"; cat "$BASE/sv.log"; exit 1
+fi
+echo "PASS: неподтверждённая остановка блокирует установку (rc=$RC)"
 
 echo "ALL INSTALLER SIMULATION CHECKS PASSED"
