@@ -76,9 +76,11 @@ if [ ! -f "$MANIFEST" ]; then
     exit 2
 fi
 
-# Единое чтение состояния службы. Доверять можно только комбинации:
-# rc=0, вывод начинается с run: и PID извлечён. Любой другой результат —
-# «состояние не подтверждено», а не «вероятно, работает».
+# Единое чтение состояния службы. Вердикт определяется ТОЛЬКО состоянием из
+# вывода sv status (run:/down:), а не кодом возврата: штатный runit может
+# вернуть rc=0 и при успешном чтении состояния down:. Ошибки sv (fail:,
+# warning:, timeout:, unable to) переводят состояние в error: это «состояние
+# не подтверждено», а не «вероятно, остановлена». PID извлекается отдельно.
 read_status() {
     label="$1"
     if STATUS_TEXT=$("$SV_BIN" status "$SERVICE_DIR" 2>&1); then
@@ -88,10 +90,27 @@ read_status() {
     fi
     echo "$STATUS_TEXT"
     STATUS_PID=$(printf '%s\n' "$STATUS_TEXT" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\1/p' | head -n 1)
+    STATUS_FIRST=$(printf '%s\n' "$STATUS_TEXT" | sed '/^[[:space:]]*$/d' | head -n 1)
+    case "$STATUS_FIRST" in
+        run:*) STATUS_STATE=run ;;
+        down:*) STATUS_STATE=down ;;
+        *) STATUS_STATE=unknown ;;
+    esac
     case "$STATUS_TEXT" in
-        run:*) STATUS_RUN=1 ;;
+        *"fail:"*|*"warning:"*|*"timeout:"*|*"unable to"*) STATUS_STATE=error ;;
+    esac
+    case "$STATUS_STATE" in
+        run) STATUS_RUN=1 ;;
         *) STATUS_RUN=0 ;;
     esac
+}
+
+# Единственный предикат подтверждённой остановки, общий для обоих этапов
+# установки: остановка подтверждена тогда и только тогда, когда sv status
+# вывел состояние down: для этой службы. Пустой вывод, fail:, warning:,
+# таймаут и код возврата сами по себе остановку не подтверждают.
+service_stopped_confirmed() {
+    [ "$STATUS_STATE" = "down" ]
 }
 
 echo "=== Исходное состояние службы $SERVICE ==="
@@ -99,13 +118,9 @@ echo "=== Исходное состояние службы $SERVICE ==="
 # ДРУГОЙ процесс. Если состояние службы определить нельзя, установка не
 # начинается: иначе старый процесс можно принять за новый.
 read_status initial
-if [ "$STATUS_RUN" -ne 1 ]; then
-    echo "ОШИБКА: служба $SERVICE не работает (sv status rc=$STATUS_RC). Установка не начата."
+if [ "$STATUS_STATE" != "run" ]; then
+    echo "ОШИБКА: служба $SERVICE не работает (state=${STATUS_STATE}, rc=$STATUS_RC). Установка не начата."
     echo "Нужен работающий бот: иначе нельзя доказать, что после перезапуска запущен новый код."
-    exit 2
-fi
-if [ "$STATUS_RC" -ne 0 ]; then
-    echo "ОШИБКА: sv status вернул ошибку (rc=$STATUS_RC). Установка не начата."
     exit 2
 fi
 if [ -z "$STATUS_PID" ]; then
@@ -154,25 +169,28 @@ echo "=== Остановка службы $SERVICE перед заменой к�
 # подняло бы уже заменённый bot.py — до импорта реестра holdout. sv down
 # отключает автозапуск, поэтому в окне между заменой и импортом службу может
 # поднять только установщик, и только после проверки реестра. Остановка
-# обязана быть подтверждена состоянием, а не кодом возврата.
-if ! "$SV_BIN" down "$SERVICE_DIR"; then
-    echo "ОШИБКА: sv down вернул ошибку. Файлы не изменены."
-    exit 2
+# обязана быть подтверждена состоянием down: из sv status (тем же предикатом,
+# что и проверка после импорта), а не кодом возврата: runit может вернуть
+# rc=0 при успешном чтении состояния down:, и такое ложное «не остановлена»
+# оставило бы рабочий бот выключенным.
+DOWN_RC=0
+"$SV_BIN" down "$SERVICE_DIR" || DOWN_RC=$?
+if [ "$DOWN_RC" -ne 0 ]; then
+    echo "ВНИМАНИЕ: sv down вернул rc=$DOWN_RC; проверяю фактическое состояние службы."
 fi
 STOP_TRIES=0
 STOP_CONFIRMED=0
 while [ "$STOP_TRIES" -lt 10 ]; do
     STOP_TRIES=$((STOP_TRIES + 1))
     read_status stopping
-    if [ "$STATUS_RC" -eq 1 ] && [ "$STATUS_RUN" -eq 0 ]; then
-        case "$STATUS_TEXT" in
-            down:*) STOP_CONFIRMED=1; break ;;
-        esac
+    if service_stopped_confirmed; then
+        STOP_CONFIRMED=1
+        break
     fi
     sleep 1
 done
 if [ "$STOP_CONFIRMED" -ne 1 ]; then
-    echo "ОШИБКА: служба $SERVICE не подтвердила остановку (run=$STATUS_RUN, rc=$STATUS_RC). Установка не начата, файлы не изменены."
+    echo "ОШИБКА: служба $SERVICE не подтвердила остановку (state=${STATUS_STATE}, rc=$STATUS_RC, sv down rc=$DOWN_RC). Установка не начата, файлы не изменены."
     exit 2
 fi
 echo "SERVICE_STOPPED pid=$PID0"
@@ -313,12 +331,35 @@ fi
 
 echo "=== Проверка, что служба всё ещё остановлена ==="
 # Пока шёл импорт, службу не должен был поднять никто: иначе новый код уже
-# принимал бы подтверждения с неполным реестром. Проверка выполняется после
-# импорта и до запуска: любое расхождение ведёт к остановке и откату.
+# принимал бы подтверждения с неполным реестром. Принимается только
+# подтверждённое состояние down: (тот же предикат, что при остановке).
+# Пустой вывод, fail:, warning:, таймаут и код возврата остановку НЕ
+# подтверждают. Любое иное состояние ведёт к попытке остановки, а файлы
+# откатываются только после подтверждённой остановки: восстановление кода
+# на неподтверждённо остановленной службе запрещено.
 read_status still_stopped
-if [ "$STATUS_RUN" -ne 0 ]; then
-    echo "ОШИБКА: служба $SERVICE запустилась во время установки (pid ${STATUS_PID:-неизвестно}, run=$STATUS_RUN, rc=$STATUS_RC): новый код мог принять данные до импорта реестра. Останавливаю службу и выполняю откат кода."
-    "$SV_BIN" down "$SERVICE_DIR" >/dev/null 2>&1 || true
+if ! service_stopped_confirmed; then
+    echo "ОШИБКА: остановка службы $SERVICE после импорта не подтверждена (state=${STATUS_STATE}, rc=$STATUS_RC, pid=${STATUS_PID:-неизвестно}). Пытаюсь остановить службу и подтвердить состояние."
+    STOP_RC=0
+    STOP_TRIES=0
+    STOP_CONFIRMED=0
+    while [ "$STOP_TRIES" -lt 10 ]; do
+        STOP_TRIES=$((STOP_TRIES + 1))
+        STOP_RC=0
+        "$SV_BIN" down "$SERVICE_DIR" >/dev/null 2>&1 || STOP_RC=$?
+        read_status stopping_after_import
+        if service_stopped_confirmed; then
+            STOP_CONFIRMED=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$STOP_CONFIRMED" -ne 1 ]; then
+        echo "ОШИБКА: служба $SERVICE не остановлена и её состояние не подтверждено (state=${STATUS_STATE}, rc=$STATUS_RC, sv down rc=$STOP_RC, pid=${STATUS_PID:-неизвестно})."
+        echo "Файлы НЕ откатываются: восстановление кода на неподтверждённо остановленной службе запрещено. Установка прервана, установленный код оставлен как есть; реестр holdout импортирован до этой проверки. Проверь вручную: $SV_BIN status $SERVICE_DIR"
+        exit 5
+    fi
+    echo "Остановка подтверждена после импорта. Выполняю откат кода."
     rollback
     exit 4
 fi
@@ -333,8 +374,8 @@ if ! "$SV_BIN" up "$SERVICE_DIR"; then
 fi
 sleep 6
 read_status after_start_1
-if [ "$STATUS_RC" -ne 0 ] || [ "$STATUS_RUN" -ne 1 ] || [ -z "$STATUS_PID" ]; then
-    echo "ОШИБКА: служба $SERVICE не подтвердила запуск (run=$STATUS_RUN, pid=${STATUS_PID:-неизвестно}, rc=$STATUS_RC). Выполняю откат кода."
+if [ "$STATUS_STATE" != "run" ] || [ -z "$STATUS_PID" ]; then
+    echo "ОШИБКА: служба $SERVICE не подтвердила запуск (state=${STATUS_STATE}, pid=${STATUS_PID:-неизвестно}, rc=$STATUS_RC). Выполняю откат кода."
     rollback
     exit 4
 fi
@@ -346,8 +387,8 @@ if [ "$PID1" = "$PID0" ]; then
 fi
 sleep 4
 read_status after_start_2
-if [ "$STATUS_RC" -ne 0 ] || [ "$STATUS_RUN" -ne 1 ] || [ -z "$STATUS_PID" ]; then
-    echo "ОШИБКА: служба $SERVICE не подтвердила устойчивый запуск (run=$STATUS_RUN, pid=${STATUS_PID:-неизвестно}, rc=$STATUS_RC). Выполняю откат кода."
+if [ "$STATUS_STATE" != "run" ] || [ -z "$STATUS_PID" ]; then
+    echo "ОШИБКА: служба $SERVICE не подтвердила устойчивый запуск (state=${STATUS_STATE}, pid=${STATUS_PID:-неизвестно}, rc=$STATUS_RC). Выполняю откат кода."
     rollback
     exit 4
 fi

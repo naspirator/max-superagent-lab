@@ -50,6 +50,7 @@ state=$(cat "$state_dir/state" 2>/dev/null || echo run)
 set_want() { echo "$1" > "$state_dir/want"; }
 case "$1" in
     status)
+        marker="${HOLDOUT_MARKER:-/nonexistent}/holdout.txt"
         case "$mode" in
             status_fail)
                 echo "sv: unable to connect to service" >&2
@@ -59,10 +60,44 @@ case "$1" in
                 echo "down: $2: 1s, normally up"
                 exit 1
                 ;;
+            holdout_status_empty_once)
+                # После импорта состояние один раз не читается: пустой вывод
+                # с rc=0 не должен считаться подтверждённой остановкой.
+                if [ -f "$marker" ] && [ ! -f "$state_dir/empty_once" ]; then
+                    : > "$state_dir/empty_once"
+                    exit 0
+                fi
+                ;;
+            holdout_status_fail)
+                # sv status недоступен после импорта: остановку подтвердить
+                # нельзя, откат файлов без подтверждения запрещён.
+                if [ -f "$marker" ]; then
+                    echo "sv: unable to connect to service" >&2
+                    exit 2
+                fi
+                ;;
+            stray_after_import*)
+                # Службу поднял кто-то посторонний во время импорта, не
+                # установщик: состояние становится run: с новым PID.
+                if [ -f "$marker" ] && [ ! -f "$state_dir/stray" ]; then
+                    : > "$state_dir/stray"
+                    pid=$((pid + 1))
+                    state=run
+                    echo run > "$state_dir/state"
+                    echo "$pid" > "$state_dir/pid"
+                fi
+                ;;
         esac
         if [ "$state" = "down" ]; then
             echo "down: $2: 1s, normally up"
-            exit 1
+            case "$mode" in
+                status_down_rc0)
+                    # Штатный runit может вернуть rc=0 при успешном чтении
+                    # состояния down: — установщик обязан это принять.
+                    exit 0
+                    ;;
+                *) exit 1 ;;
+            esac
         fi
         case "$mode" in
             crash)
@@ -95,6 +130,13 @@ case "$1" in
         ;;
     down)
         if [ "$mode" = "down_fail" ]; then
+            echo "sv: cannot stop service" >&2
+            exit 1
+        fi
+        if [ "$mode" = "stray_after_import_stuck" ] \
+           && [ -f "${HOLDOUT_MARKER:-/nonexistent}/holdout.txt" ]; then
+            # Повторный sv down после постороннего запуска не срабатывает:
+            # остановку подтвердить нельзя, откат файлов запрещён.
             echo "sv: cannot stop service" >&2
             exit 1
         fi
@@ -542,7 +584,8 @@ RC=$?
 set -e
 [ "$RC" -eq 2 ] || { echo "unexpected rc=$RC"; echo "$OUT"; exit 1; }
 assert_no_installed "$OUT"
-echo "$OUT" | grep -q "sv down вернул ошибку" || { echo "$OUT"; exit 1; }
+echo "$OUT" | grep -q "не подтвердила остановку" || { echo "$OUT"; exit 1; }
+echo "$OUT" | grep -q "sv down rc=1" || { echo "$OUT"; exit 1; }
 assert_file_contains "$PROJ/bot.py" "OLD BOT"
 if grep -q "holdout_at_start" "$BASE/sv.log"; then
     echo "FAIL: была попытка запуска службы"; cat "$BASE/sv.log"; exit 1
@@ -568,5 +611,97 @@ if grep -q "holdout_at_start" "$BASE/sv.log"; then
     echo "FAIL: служба запускалась"; cat "$BASE/sv.log"; exit 1
 fi
 echo "PASS: неподтверждённая остановка блокирует установку (rc=$RC)"
+
+echo "=== 20. sv status с rc=0 при down: — остановка принимается ==="
+# Контрпример из ревью: штатный runit может вернуть rc=0 при успешном чтении
+# состояния down:. Установщик не должен отклонять такую остановку и оставлять
+# рабочий бот выключенным.
+make_project
+make_source
+reset_sv
+OUT=$(OWNER_APPROVED=1 run_installer "$PROJ" status_down_rc0 2>&1) || { echo "$OUT"; exit 1; }
+echo "$OUT" | grep -q "SERVICE_STOPPED" || { echo "$OUT"; exit 1; }
+echo "$OUT" | grep -q "INSTALLED" || { echo "$OUT"; exit 1; }
+assert_file_contains "$PROJ/bot.py" "NEW BOT"
+grep -q "down_bot=old" "$BASE/sv.log" || {
+    echo "FAIL: код заменён при работающей службе"; cat "$BASE/sv.log"; exit 1
+}
+grep -q "holdout_at_start=yes" "$BASE/sv.log" || {
+    echo "FAIL: служба запущена не после импорта реестра"; cat "$BASE/sv.log"; exit 1
+}
+echo "PASS: rc=0 при состоянии down: не блокирует установку"
+
+echo "=== 21. Пустой sv status после импорта — не остановка, безопасный откат ==="
+# Пустой вывод с rc=0 не подтверждает down:. Установщик обязан остановить
+# службу, подтвердить down: заново и только затем откатить код.
+make_project
+make_source
+reset_sv
+set +e
+OUT=$(OWNER_APPROVED=1 run_installer "$PROJ" holdout_status_empty_once 2>&1)
+RC=$?
+set -e
+[ "$RC" -eq 4 ] || { echo "unexpected rc=$RC"; echo "$OUT"; exit 1; }
+assert_no_installed "$OUT"
+echo "$OUT" | grep -q "после импорта не подтверждена" || { echo "$OUT"; exit 1; }
+echo "$OUT" | grep -q "Остановка подтверждена после импорта" || { echo "$OUT"; exit 1; }
+assert_file_contains "$PROJ/bot.py" "OLD BOT"
+assert_file_contains "$PROJ/maxfinance_test/__init__.py" 'VALUE = "old"'
+echo "PASS: пустой ответ sv status не принят за остановку, код откатан после подтверждения (rc=$RC)"
+
+echo "=== 22. Ошибка sv status после импорта — откат запрещён (fail closed) ==="
+# fail:/недоступность sv после импорта: остановку подтвердить нельзя, поэтому
+# файлы не откатываются, а установка прерывается без INSTALLED.
+make_project
+make_source
+reset_sv
+set +e
+OUT=$(OWNER_APPROVED=1 run_installer "$PROJ" holdout_status_fail 2>&1)
+RC=$?
+set -e
+[ "$RC" -eq 5 ] || { echo "unexpected rc=$RC"; echo "$OUT"; exit 1; }
+assert_no_installed "$OUT"
+echo "$OUT" | grep -q "не остановлена и её состояние не подтверждено" || { echo "$OUT"; exit 1; }
+echo "$OUT" | grep -q "Файлы НЕ откатываются" || { echo "$OUT"; exit 1; }
+assert_file_contains "$PROJ/bot.py" "NEW BOT"
+if grep -q "sv restart" "$BASE/sv.log"; then
+    echo "FAIL: откат запущен без подтверждённой остановки"; cat "$BASE/sv.log"; exit 1
+fi
+echo "PASS: неподтверждённая остановка блокирует откат файлов (rc=$RC)"
+
+echo "=== 23. Посторонний запуск после импорта, остановить нельзя — fail closed ==="
+# Кто-то поднял службу во время импорта, повторный sv down не срабатывает.
+# Восстановление файлов на работающей службе запрещено: остаётся новый код,
+# установка прерывается без INSTALLED.
+make_project
+make_source
+reset_sv
+set +e
+OUT=$(OWNER_APPROVED=1 run_installer "$PROJ" stray_after_import_stuck 2>&1)
+RC=$?
+set -e
+[ "$RC" -eq 5 ] || { echo "unexpected rc=$RC"; echo "$OUT"; exit 1; }
+assert_no_installed "$OUT"
+echo "$OUT" | grep -q "Файлы НЕ откатываются" || { echo "$OUT"; exit 1; }
+assert_file_contains "$PROJ/bot.py" "NEW BOT"
+if grep -q "sv restart" "$BASE/sv.log"; then
+    echo "FAIL: откат запущен на неподтверждённо остановленной службе"; cat "$BASE/sv.log"; exit 1
+fi
+echo "PASS: посторонний запуск без подтверждённой остановки не откатывает код (rc=$RC)"
+
+echo "=== 24. Посторонний запуск после импорта, остановка подтверждена — откат ==="
+make_project
+make_source
+reset_sv
+set +e
+OUT=$(OWNER_APPROVED=1 run_installer "$PROJ" stray_after_import 2>&1)
+RC=$?
+set -e
+[ "$RC" -eq 4 ] || { echo "unexpected rc=$RC"; echo "$OUT"; exit 1; }
+assert_no_installed "$OUT"
+echo "$OUT" | grep -q "Остановка подтверждена после импорта" || { echo "$OUT"; exit 1; }
+assert_file_contains "$PROJ/bot.py" "OLD BOT"
+assert_file_contains "$PROJ/maxfinance_test/__init__.py" 'VALUE = "old"'
+echo "PASS: после подтверждённой остановки посторонний запуск ведёт к откату (rc=$RC)"
 
 echo "ALL INSTALLER SIMULATION CHECKS PASSED"
