@@ -8,7 +8,10 @@
 # непригоден, хотя проверка «прошла».
 #
 # Коды выхода: 2 — не выполнены предусловия, 3 — архив или база не прошли
-# проверку (недоделанный архив удаляется, чтобы его не приняли за готовый).
+# проверку. Пока архив не проверен целиком, готовым он не считается: при
+# любом сбое (включая нехватку места под временный каталог проверки) файл
+# архива и его SHA-256 удаляются, чтобы недоделанную копию нельзя было
+# принять за готовую.
 set -eu
 
 STAMP=$(date +%Y%m%d-%H%M%S)
@@ -26,7 +29,18 @@ mkdir -p "$TARGET"
 
 WORK=$(mktemp -d "$TARGET/.work-$STAMP.XXXXXX")
 PART="$WORK/backup.tar"
-cleanup() { rm -rf "$WORK" "$OUT.part"; }
+# DONE=1 выставляется только перед BACKUP_OK. Любой другой выход, включая
+# аварийный из-за set -e, удаляет итоговый архив: непроверенная копия не
+# должна оставаться на диске рядом с проверенными.
+DONE=0
+cleanup() {
+    status=$?
+    rm -rf "$WORK" "$OUT.part" || true
+    if [ "$DONE" != "1" ]; then
+        rm -f "$OUT" "$OUT.sha256" || true
+    fi
+    exit "$status"
+}
 trap cleanup EXIT
 
 fail() {
@@ -73,7 +87,8 @@ tar cf "$PART" -C "$PARENT" \
     --exclude="$NAME/finance.db-shm" \
     "$NAME" \
     || fail 3 "tar не собрал архив из $PARENT/$NAME"
-mkdir -p "$WORK/add/$NAME"
+mkdir -p "$WORK/add/$NAME" \
+    || fail 3 "не удалось подготовить каталог для снимка базы"
 cp "$WORK/finance.db" "$WORK/add/$NAME/finance.db" \
     || fail 3 "не удалось подготовить снимок базы для архива"
 tar rf "$PART" -C "$WORK/add" "$NAME/finance.db" \
@@ -97,7 +112,9 @@ COUNT_DB=$(printf '%s\n' "$LIST" | grep -cx "$NAME/finance.db" || true)
     || fail 3 "в архиве $COUNT_DB записей $NAME/finance.db вместо одной"
 
 echo "=== Проверка базы из архива ==="
-mkdir -p "$WORK/verify"
+# Каталог проверки создаётся ДО проверки базы. Его сбой (например, кончилось
+# место) не должен оставлять итоговый архив непроверенным: fail() удаляет его.
+mkdir -p "$WORK/verify" || fail 3 "не удалось создать каталог проверки $WORK/verify"
 tar xzf "$OUT" -C "$WORK/verify" "$NAME/finance.db" \
     || fail 3 "база не извлекается из архива"
 python3 - "$WORK/verify/$NAME/finance.db" "$WORK/check.txt" <<'PY' || fail 3 "база из архива не прошла integrity_check"
@@ -119,4 +136,5 @@ if int(expected[1]) != reports:
     raise SystemExit(3)
 PY
 
+DONE=1
 echo "BACKUP_OK $OUT"

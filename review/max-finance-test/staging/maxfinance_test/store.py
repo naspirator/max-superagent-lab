@@ -141,10 +141,35 @@ class ModeStore:
         except sqlite3.Error:
             return False
 
+    def _schema_version(self) -> int | None:
+        """Версия схемы из meta; None, если meta нет или значение испорчено."""
+        if "meta" not in self._tables():
+            return None
+        try:
+            with closing(sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)) as db:
+                row = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        except sqlite3.Error:
+            return None
+        if not row:
+            return None
+        try:
+            return int(row[0])
+        except (TypeError, ValueError):
+            return None
+
     def initialize(self) -> None:
         installed = self.root / "installed"
         had_schema = self._has_schema()
         had_holdout = "holdout" in self._tables()
+        # Потеря таблицы holdout в базе схемы 2 — это потеря данных, а не
+        # миграция v1 -> v2. Иначе реестр молча создавался бы заново, и фото
+        # отложенной выборки снова могли бы попасть в обучение. Fail closed:
+        # тестовый режим остаётся недоступен, пока база не восстановлена.
+        if had_schema and not had_holdout and (self._schema_version() or 0) >= 2:
+            raise IsolationError(
+                "В базе схемы 2 пропала таблица holdout: это потеря данных, а не миграция. "
+                "Восстанови базу из резервной копии; до этого тестовый режим недоступен."
+            )
         # Режим уже был установлен, а базы (или её схемы) больше нет: это
         # потеря данных, а не первая установка.
         broken = installed.is_file() and not had_schema
@@ -455,6 +480,7 @@ class ModeStore:
         Возвращает число добавленных отпечатков.
         """
         added = 0
+        demoted = 0
         with closing(self.connect()) as db, db:
             for record in records:
                 if not isinstance(record, dict):
@@ -462,21 +488,31 @@ class ModeStore:
                 if str(record.get("split") or "").strip().lower() != "holdout":
                     continue
                 sha = _norm_sha(record.get("sha256"))
-                if db.execute(
+                if not db.execute(
                     "SELECT 1 FROM holdout WHERE photo_sha=?", (sha,)
                 ).fetchone():
-                    continue
-                db.execute(
-                    "INSERT INTO holdout(photo_sha,image,note,imported_at) VALUES (?,?,?,?)",
-                    (
-                        sha,
-                        str(record.get("image") or ""),
-                        str(record.get("reason") or ""),
-                        _now(),
-                    ),
-                )
-                added += 1
-        self.audit(None, "holdout_imported", f"added={added} source={source}"[:2000])
+                    db.execute(
+                        "INSERT INTO holdout(photo_sha,image,note,imported_at) VALUES (?,?,?,?)",
+                        (
+                            sha,
+                            str(record.get("image") or ""),
+                            str(record.get("reason") or ""),
+                            _now(),
+                        ),
+                    )
+                    added += 1
+                # Поздний импорт: пример, подтверждённый ДО появления реестра,
+                # мог сохраниться как обучающий. Реестр важнее: уже сохранённые
+                # примеры этого фото переводятся в holdout.
+                demoted += db.execute(
+                    "UPDATE examples SET split='holdout' WHERE photo_sha=? AND split<>'holdout'",
+                    (sha,),
+                ).rowcount
+        self.audit(
+            None,
+            "holdout_imported",
+            f"added={added} demoted={demoted} source={source}"[:2000],
+        )
         return added
 
     def holdout_photos(self) -> list[dict[str, Any]]:

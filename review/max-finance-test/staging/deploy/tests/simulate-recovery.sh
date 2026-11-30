@@ -48,6 +48,13 @@ state=$(cat "$SV_STATE/state" 2>/dev/null || echo run)
 pid=$(cat "$SV_STATE/pid" 2>/dev/null || echo 100)
 case "$1" in
     status)
+        if [ "${SV_STATUS_FAIL:-0}" = "1" ]; then
+            echo "sv: unable to connect to service" >&2
+            exit 2
+        fi
+        if [ "${SV_STATUS_EMPTY:-0}" = "1" ]; then
+            exit 0
+        fi
         if [ "$state" = "run" ]; then
             echo "run: $2: (pid $pid) 3s"
         else
@@ -66,6 +73,21 @@ case "$1" in
 esac
 STUB
 chmod +x "$BIN/sv"
+
+# mkdir, который может имитировать нехватку места именно под каталог проверки:
+# так проверяется, что непроверенный архив не остаётся на диске.
+cat > "$BIN/mkdir" <<'STUB'
+#!/bin/sh
+if [ "${BREAK_VERIFY_MKDIR:-0}" = "1" ]; then
+    for arg in "$@"; do
+        case "$arg" in
+            */verify) echo "mkdir: cannot create directory '$arg': No space left on device" >&2; exit 1 ;;
+        esac
+    done
+fi
+exec /bin/mkdir "$@"
+STUB
+chmod +x "$BIN/mkdir"
 
 cat > "$BIN/sleep" <<'STUB'
 #!/bin/sh
@@ -267,7 +289,7 @@ OUT=$(run_rollback "$ARCHIVE" "$BASE/transfer-7" APPLY=1 SV_IGNORE_DOWN=1 2>&1)
 RC=$?
 set -e
 [ "$RC" -eq 4 ] || { echo "$OUT"; fail "ожидался rc=4, получен $RC"; }
-echo "$OUT" | grep -q "всё ещё работает" || { echo "$OUT"; fail "нет сообщения о работающей службе"; }
+echo "$OUT" | grep -q "не подтверждена" || { echo "$OUT"; fail "нет сообщения о работающей службе"; }
 grep -q "BOT-new" "$PROJ/bot.py" || fail "код изменён при работающем боте"
 grep -q "sv up" "$SVLOG" || fail "служба не возвращена в рабочее состояние"
 echo "PASS: работающая служба блокирует восстановление (rc=$RC)"
@@ -314,5 +336,67 @@ tar xzf "$PRE" -C "$BASE/extract10" max-finance-stage/bot.py
 grep -q "BOT-new" "$BASE/extract10/max-finance-stage/bot.py" \
     || fail "снимок до отката не содержит прежний код"
 echo "PASS: код и база откачены, старый -wal удалён, служба запущена"
+
+echo "=== R11. Откат: sv status не отвечает — остановка не подтверждена ==="
+make_project new 1
+reset_sv
+set +e
+OUT=$(run_rollback "$ARCHIVE" "$BASE/transfer-11" APPLY=1 SV_STATUS_FAIL=1 2>&1)
+RC=$?
+set -e
+[ "$RC" -eq 4 ] || { echo "$OUT"; fail "ожидался rc=4, получен $RC"; }
+echo "$OUT" | grep -q "остановка max-finance не подтверждена" \
+    || { echo "$OUT"; fail "нет сообщения о неподтверждённой остановке"; }
+grep -q "BOT-new" "$PROJ/bot.py" || fail "код изменён без подтверждённой остановки"
+grep -q "sv up" "$SVLOG" || fail "служба не возвращена в рабочее состояние"
+echo "PASS: ошибка sv status не считается остановкой (rc=$RC)"
+
+echo "=== R12. Откат: пустой ответ sv status — остановка не подтверждена ==="
+make_project new 1
+reset_sv
+set +e
+OUT=$(run_rollback "$ARCHIVE" "$BASE/transfer-12" APPLY=1 SV_STATUS_EMPTY=1 2>&1)
+RC=$?
+set -e
+[ "$RC" -eq 4 ] || { echo "$OUT"; fail "ожидался rc=4, получен $RC"; }
+echo "$OUT" | grep -q "пустой ответ" || { echo "$OUT"; fail "нет сообщения о пустом ответе"; }
+grep -q "BOT-new" "$PROJ/bot.py" || fail "код изменён без подтверждённой остановки"
+echo "PASS: пустой sv status не считается остановкой (rc=$RC)"
+
+echo "=== R13. Откат: RESTORE_DB=1 без базы в архиве — до остановки службы ==="
+mkdir -p "$BASE/root-nodb/max-finance-stage"
+for f in bot.py finance_v3.py ocr_v3.py reports.py sheets_v3.py; do
+    printf 'BOT-old\n' > "$BASE/root-nodb/max-finance-stage/$f"
+done
+tar czf "$BASE/nodb.tar.gz" -C "$BASE/root-nodb" max-finance-stage
+make_project new 1
+reset_sv
+set +e
+OUT=$(run_rollback "$BASE/nodb.tar.gz" "$BASE/transfer-13" APPLY=1 RESTORE_DB=1 2>&1)
+RC=$?
+set -e
+[ "$RC" -eq 3 ] || { echo "$OUT"; fail "ожидался rc=3, получен $RC"; }
+echo "$OUT" | grep -q "нет max-finance-stage/finance.db" \
+    || { echo "$OUT"; fail "нет сообщения об отсутствии базы"; }
+if grep -q "sv down" "$SVLOG"; then fail "служба остановлена до обнаружения отсутствия базы"; fi
+grep -q "BOT-new" "$PROJ/bot.py" || fail "код изменён при отсутствии базы в архиве"
+echo "PASS: отсутствие базы обнаружено до остановки и замены кода (rc=$RC)"
+
+echo "=== R14. Резервная копия: сбой каталога проверки не оставляет архив ==="
+make_project old 2
+reset_sv
+T14="$BASE/transfer-14"
+mkdir -p "$T14"
+set +e
+OUT=$(TARGET="$T14" PROJECT="$PROJ" PATH="$BIN:$PATH" BREAK_VERIFY_MKDIR=1 sh "$BACKUP" 2>&1)
+RC=$?
+set -e
+[ "$RC" -eq 3 ] || { echo "$OUT"; fail "ожидался rc=3, получен $RC"; }
+echo "$OUT" | grep -q "не удалось создать каталог проверки" \
+    || { echo "$OUT"; fail "нет сообщения о сбое каталога проверки"; }
+[ -z "$(backup_archive "$T14")" ] || fail "непроверенный архив остался на диске"
+if ls "$T14"/*.sha256 >/dev/null 2>&1; then fail "SHA-256 непроверенного архива остался"; fi
+[ -z "$(ls -A "$T14")" ] || fail "во временном каталоге остались файлы: $(ls -A "$T14")"
+echo "PASS: сбой проверки не оставляет ни архива, ни SHA-256 (rc=$RC)"
 
 echo "ALL RECOVERY SIMULATION CHECKS PASSED"

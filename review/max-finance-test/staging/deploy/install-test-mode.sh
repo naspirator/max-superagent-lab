@@ -8,6 +8,11 @@
 # (изнутри Ubuntu тот же путь виден как
 #  /data/data/com.termux/files/home/max-finance-test-deploy).
 #
+# Обязательные входные данные при OWNER_APPROVED=1:
+#   $SOURCE/manifest.json — манифест фотобазы с записями split=holdout.
+# Без него установка не начинается: иначе фото отложенной выборки могло бы
+# стать обучающим примером.
+#
 # Без OWNER_APPROVED=1 скрипт только проверяет пакет и ничего не меняет.
 # Установка выполняется только после явного согласования владельца.
 set -eu
@@ -20,6 +25,8 @@ PREFIX_DIR="${PREFIX:-/data/data/com.termux/files/usr}"
 SV_BIN="${SV_BIN:-$PREFIX_DIR/bin/sv}"
 SERVICE_DIR="${SERVICE_DIR:-$PREFIX_DIR/var/service/$SERVICE}"
 PYTHON="$PROJECT/.venv/bin/python"
+MANIFEST="${MANIFEST:-$SOURCE/manifest.json}"
+TEST_ROOT="${TEST_ROOT:-${FINANCE_TEST_DIR:-$PROJECT/test-mode}}"
 
 [ -d "$SOURCE/maxfinance_test" ] || { echo "Нет пакета: $SOURCE"; exit 2; }
 [ -f "$SOURCE/bot.py" ] || { echo "Нет bot.py в пакете"; exit 2; }
@@ -53,6 +60,41 @@ if [ "$OWNER_APPROVED" != "1" ]; then
     echo "DRY_RUN: пакет проверен. Установка не выполнена; нужно явное OWNER_APPROVED=1."
     exit 0
 fi
+
+if [ ! -f "$MANIFEST" ]; then
+    echo "ОШИБКА: нет манифеста фотобазы $MANIFEST (нужен файл с записями split=holdout)."
+    echo "Установка не начата: без реестра holdout отложенная выборка попадала бы в обучение."
+    exit 2
+fi
+
+echo "=== Исходное состояние службы $SERVICE ==="
+# PID до установки — доказательство того, что после sv restart работает
+# ДРУГОЙ процесс. Если состояние службы определить нельзя, установка не
+# начинается: иначе старый процесс можно принять за новый.
+if STATUS0=$("$SV_BIN" status "$SERVICE_DIR" 2>&1); then
+    RC0=0
+else
+    RC0=$?
+fi
+echo "$STATUS0"
+case "$STATUS0" in
+    run:*) ;;
+    *)
+        echo "ОШИБКА: служба $SERVICE не работает (sv status rc=$RC0). Установка не начата."
+        echo "Нужен работающий бот: иначе нельзя доказать, что после перезапуска запущен новый код."
+        exit 2
+        ;;
+esac
+if [ "$RC0" -ne 0 ]; then
+    echo "ОШИБКА: sv status вернул ошибку (rc=$RC0). Установка не начата."
+    exit 2
+fi
+PID0=$(printf '%s\n' "$STATUS0" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\1/p' | head -n 1)
+if [ -z "$PID0" ]; then
+    echo "ОШИБКА: не удалось определить PID службы $SERVICE из sv status. Установка не начата."
+    exit 2
+fi
+echo "PID0=$PID0"
 
 STAMP=$(date +%Y%m%d-%H%M%S)
 BACKUP_DIR="$HOME/max-server/transfer"
@@ -151,11 +193,21 @@ then
 fi
 
 echo "=== Перезапуск службы ==="
-# PID до перезапуска: если sv restart вернул ошибку или ничего не сделал,
-# служба продолжит работать прежним процессом, и «run:» будет относиться к
-# старому коду. Установка считается успешной только при смене PID.
-STATUS0=$("$SV_BIN" status "$SERVICE_DIR" 2>&1 || true)
-PID0=$(printf '%s\n' "$STATUS0" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\1/p' | head -n 1)
+# Служба могла перезапуститься за время установки: тогда базовый PID уже не
+# тот, и проверка «PID сменился» ничего не доказывает. Перед перезапуском
+# состояние сверяется с исходным.
+if STATUS_PRE=$("$SV_BIN" status "$SERVICE_DIR" 2>&1); then
+    RC_PRE=0
+else
+    RC_PRE=$?
+fi
+echo "$STATUS_PRE"
+PID_PRE=$(printf '%s\n' "$STATUS_PRE" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\1/p' | head -n 1)
+if [ "$RC_PRE" -ne 0 ] || [ "$PID_PRE" != "$PID0" ]; then
+    echo "ОШИБКА: состояние службы изменилось во время установки (было pid $PID0, стало ${PID_PRE:-неизвестно}, rc=$RC_PRE). Выполняю откат кода."
+    rollback
+    exit 4
+fi
 if ! "$SV_BIN" restart "$SERVICE_DIR"; then
     echo "ОШИБКА: sv restart вернул ошибку. Выполняю откат кода."
     rollback
@@ -189,6 +241,42 @@ echo "$STATUS2"
 PID2=$(printf '%s\n' "$STATUS2" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\1/p' | head -n 1)
 if [ "$PID1" != "$PID2" ]; then
     echo "ОШИБКА: служба $SERVICE перезапускается (crash-loop). Выполняю откат кода."
+    rollback
+    exit 4
+fi
+
+echo "=== Импорт реестра отложенной выборки ==="
+# Реестр holdout обязателен при установке: без него подтверждённое фото
+# отложенной выборки стало бы обучающим примером. Импорт выполняется на уже
+# установленном коде и до объявления INSTALLED; при сбое код откатывается.
+if ! proot-distro login ubuntu -- sh -s "$PROJECT" "$MANIFEST" "$TEST_ROOT" "$PYTHON" <<'INNER_HOLDOUT'
+set -eu
+project="$1"
+manifest="$2"
+root="$3"
+python="$4"
+[ -f "$manifest" ] || { echo "Нет манифеста фотобазы: $manifest"; exit 2; }
+cd "$project"
+"$python" - "$manifest" "$root" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, ".")
+from maxfinance_test.store import ModeStore
+
+manifest = Path(sys.argv[1])
+records = json.loads(manifest.read_text(encoding="utf-8")).get("records", [])
+store = ModeStore(sys.argv[2])
+store.initialize()
+added = store.import_holdout(records, source=manifest.name)
+registry = store.holdout_photos()
+print("HOLDOUT_IMPORT added", added, "registry", len(registry))
+raise SystemExit(0 if registry else 2)
+PY
+INNER_HOLDOUT
+then
+    echo "ОШИБКА: реестр отложенной выборки не импортирован. Выполняю откат кода."
     rollback
     exit 4
 fi

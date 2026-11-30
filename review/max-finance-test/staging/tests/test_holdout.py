@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from maxfinance_test.model import Item, Report
-from maxfinance_test.store import SCHEMA_VERSION, ModeStore
+from maxfinance_test.store import SCHEMA_VERSION, IsolationError, ModeStore
 
 
 def make_prod(path: Path) -> None:
@@ -116,3 +116,52 @@ def test_holdout_table_is_added_to_existing_database(tmp_path):
     assert again.staff()
     assert again.import_holdout([holdout_record("d.jpg", b"d")]) == 1
     assert again.is_holdout(sha(b"d"))
+
+def test_late_holdout_import_demotes_saved_train_example(store):
+    """Поздний импорт реестра переводит уже сохранённый train-пример в holdout."""
+    photo = b"late-holdout-photo"
+    path = store.input_dir / "late.jpg"
+    path.write_bytes(photo)
+    example_id = store.record_confirmed(report_with_photo(path), None, photo, 1, "train")
+    assert [item["split"] for item in store.examples()] == ["train"]
+
+    assert store.import_holdout([holdout_record("late.jpg", photo)], source="late") == 1
+
+    assert store.stats()["train"] == 0
+    assert store.stats()["holdout"] == 1
+    assert [item["id"] for item in store.examples("holdout")] == [example_id]
+    assert store.few_shot() == []
+    with store.connect() as db:
+        detail = db.execute(
+            "SELECT detail FROM audit WHERE action='holdout_imported'"
+        ).fetchone()[0]
+    assert "demoted=1" in detail
+
+
+def test_lost_holdout_table_in_schema_2_is_damage_not_migration(tmp_path):
+    """Пропажа holdout в схеме 2 — потеря данных, а не миграция v1 -> v2."""
+    prod = tmp_path / "prod" / "finance.db"
+    prod.parent.mkdir()
+    make_prod(prod)
+    root = tmp_path / "test"
+    first = ModeStore(root, prod_db=prod)
+    first.initialize()
+    with first.connect() as db, db:
+        db.execute("DROP TABLE holdout")
+
+    damaged = ModeStore(root, prod_db=prod)
+    with pytest.raises(IsolationError):
+        damaged.initialize()
+
+    # Fail closed без побочных эффектов: таблица не создана заново, версия и
+    # журнал миграции не переписаны.
+    with sqlite3.connect(root / "test_finance.db") as db:
+        assert db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='holdout'"
+        ).fetchone() is None
+        assert db.execute(
+            "SELECT value FROM meta WHERE key='schema_version'"
+        ).fetchone()[0] == str(SCHEMA_VERSION)
+        assert db.execute(
+            "SELECT COUNT(*) FROM audit WHERE action='schema_migrated'"
+        ).fetchone()[0] == 0
