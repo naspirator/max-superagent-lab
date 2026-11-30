@@ -1,8 +1,8 @@
 ﻿# Как запустить независимую проверку Superagent
 
 Superagent работает: WSL-дистрибутив `Ubuntu-Superagent`, панель
-`http://127.0.0.1:3082`, источник GitHub включён. PR #38 создан, вершина
-`cad6262` (последний коммит с кодом; дальше только CI и отчёты).
+`http://127.0.0.1:3082`, источник GitHub включён. PR #38 создан; актуальная
+вершина и вердикты — в обновлениях в конце файла (сейчас `037aadf`).
 
 ## Почему проверка не запустилась сама
 
@@ -176,6 +176,94 @@ Original task:
 
 Where to look:
 - Fixes: git diff cad6262..196b49d -- review/max-finance-test/staging
+- Reports: review/max-finance-test/reports/ (REVIEW_RESPONSE.md, FINAL_STATUS.md,
+  ci-run.txt, REQUIREMENTS_TRACEABILITY.md)
+- Code: review/max-finance-test/staging/ (bot.py, maxfinance_test/*)
+- Deploy: review/max-finance-test/staging/deploy/ (install-test-mode.sh,
+  rollback-production.sh, backup-production.sh, tests/simulate-*.sh)
+
+Actions:
+- Check that each finding is fixed in the code itself, not only described in reports.
+- If useful: cd review/max-finance-test/staging && python -m pip install -r requirements.txt && python -m pytest tests tests_baseline && sh deploy/tests/simulate-install.sh && sh deploy/tests/simulate-recovery.sh
+- Post exactly one comment on PR #38:
+  gh pr comment 38 --repo naspirator/max-superagent-lab --body "..."
+- Verdict format: first line VERDICT: APPROVE | REVISE | BLOCKED, then only new
+  BLOCKER/MAJOR findings with file and line. Do not publish review and do not
+  change the PR.
+```
+
+## Обновление после одиннадцатого цикла (30.11.2026, 20:05 MSK)
+
+- Superagent-ревью получено: цикл 11 — **REVISE** (`VERDICT: REVISE` в PR #38).
+- Все четыре замечания исправлены: `037aadf` (код, тесты, симуляторы).
+- Ветка: `review/max-finance-test-20261127`, HEAD `037aadf`. Всё после него —
+  только отчёты и README (docs).
+- CI: run 46467126813 — success, 126 passed, `NEGATIVE_CONTROL=OK`,
+  установщик 13/13, восстановление 14/14 (`reports/ci-run.txt`).
+
+### Что нужно для повторной проверки
+
+Новый Issue от `naspirator` (человек): https://github.com/naspirator/max-superagent-lab/issues/new
+
+**Заголовок:**
+
+```text
+MAX Review: PR #38 @037aadf134c
+```
+
+**Текст:**
+
+```text
+@max535max You are MAX Reviewer, an independent reviewer. Do not modify files, push, approve or merge.
+Review pull request #38 at commit 037aadf134cc2235f43ef3333f681554b5e94cf6 (last commit with code or tests; everything after it is reports and README only - verify with: git log --name-only 037aadf..origin/review/max-finance-test-20261127) in naspirator/max-superagent-lab against main.
+
+Previous verdict (cycle 11) was REVISE with 1 BLOCKER and 3 MAJOR. They were fixed in 037aadf. Check exactly these four, and try to break the new logic:
+
+1. BLOCKER deploy/rollback-production.sh - stopping the service now requires a
+   successful sv status (exit 0 or 1) whose output starts with "down:". Empty
+   output, connection errors and fail:/timeout: mean "not confirmed": no file is
+   touched, sv up is called back and the script exits 4. RESTORE_DB=1 without
+   finance.db in the archive is rejected (exit 3) before sv down and before any
+   code replacement.
+2. MAJOR deploy/install-test-mode.sh - the initial service state is read before
+   the snapshot and before any file swap: run:, exit 0 and a parsed PID0 are
+   required, otherwise exit 2 with no changes. The state is re-checked against
+   PID0 right before sv restart. The installer also requires
+   $SOURCE/manifest.json and imports the holdout registry after restart and
+   before INSTALLED; an empty registry or a failed import rolls the code back.
+3. MAJOR holdout leak - import_holdout demotes already saved examples of the
+   same SHA-256 from train to holdout (audit demoted=N); initialize() raises
+   IsolationError when schema_version>=2 and the holdout table is missing: data
+   loss, not a v1 migration, the table is not recreated and schema_migrated is
+   not written.
+4. MAJOR deploy/backup-production.sh - DONE is set only before BACKUP_OK; any
+   other exit (including set -e) deletes the final archive and its .sha256; the
+   verify directory creation is checked with fail 3, so an unverified copy does
+   not stay on disk.
+
+Regression evidence (try to falsify it):
+- tests/test_holdout.py (6 tests), including
+  test_late_holdout_import_demotes_saved_train_example and
+  test_lost_holdout_table_in_schema_2_is_damage_not_migration
+- deploy/tests/simulate-install.sh scenarios 2, 3, 11, 12, 13 (13 scenarios total)
+- deploy/tests/simulate-recovery.sh R11-R14 (14 scenarios total); R13 proves the
+  missing DB is detected before sv down
+- CI run 46467126813 on 037aadf: 126 passed, NEGATIVE_CONTROL=OK, installer
+  13/13, recovery 14/14
+- reports/REVIEW_RESPONSE.md, section "Цикл 11"
+
+Original task:
+Модернизировать действующий проект MAX FINANCE (Telegram-бот распознавания
+рукописных финансовых отчётов шиномонтажа с записью в Google Таблицы): найти
+проект, фотобазу и сервер; сделать полную резервную копию; реализовать
+изолированный режим «MAX FINANCE TEST» в том же боте с полным ручным
+редактированием, линией распознавания, словарём сотрудников и базой
+подтверждённых примеров; провести тестирование, независимую проверку Superagent
+и независимую приёмку ChatGPT, не внедряя изменения в PROD без явного
+согласования владельца.
+
+Where to look:
+- Fixes: git diff b5f9533..037aadf -- review/max-finance-test/staging
 - Reports: review/max-finance-test/reports/ (REVIEW_RESPONSE.md, FINAL_STATUS.md,
   ci-run.txt, REQUIREMENTS_TRACEABILITY.md)
 - Code: review/max-finance-test/staging/ (bot.py, maxfinance_test/*)
