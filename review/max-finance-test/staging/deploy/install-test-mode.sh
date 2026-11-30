@@ -105,7 +105,9 @@ INNER_ROLLBACK
         echo "ОШИБКА: не удалось восстановить код из снимка: $PRE"
         return 0
     fi
-    "$SV_BIN" restart "$SERVICE_DIR" || true
+    if ! "$SV_BIN" restart "$SERVICE_DIR"; then
+        echo "ОШИБКА: служба $SERVICE не перезапущена после отката кода. Проверь вручную: $SV_BIN status $SERVICE_DIR"
+    fi
     sleep 6
     "$SV_BIN" status "$SERVICE_DIR" || true
 }
@@ -149,7 +151,16 @@ then
 fi
 
 echo "=== Перезапуск службы ==="
-"$SV_BIN" restart "$SERVICE_DIR" || true
+# PID до перезапуска: если sv restart вернул ошибку или ничего не сделал,
+# служба продолжит работать прежним процессом, и «run:» будет относиться к
+# старому коду. Установка считается успешной только при смене PID.
+STATUS0=$("$SV_BIN" status "$SERVICE_DIR" 2>&1 || true)
+PID0=$(printf '%s\n' "$STATUS0" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\1/p' | head -n 1)
+if ! "$SV_BIN" restart "$SERVICE_DIR"; then
+    echo "ОШИБКА: sv restart вернул ошибку. Выполняю откат кода."
+    rollback
+    exit 4
+fi
 sleep 6
 STATUS1=$("$SV_BIN" status "$SERVICE_DIR" 2>&1 || true)
 echo "$STATUS1"
@@ -162,11 +173,21 @@ case "$STATUS1" in
         ;;
 esac
 PID1=$(printf '%s\n' "$STATUS1" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\1/p' | head -n 1)
+if [ -z "$PID1" ]; then
+    echo "ОШИБКА: не удалось определить PID службы $SERVICE. Выполняю откат кода."
+    rollback
+    exit 4
+fi
+if [ "$PID1" = "$PID0" ]; then
+    echo "ОШИБКА: служба $SERVICE работает прежним процессом (pid $PID1): новый код не запущен. Выполняю откат кода."
+    rollback
+    exit 4
+fi
 sleep 4
 STATUS2=$("$SV_BIN" status "$SERVICE_DIR" 2>&1 || true)
 echo "$STATUS2"
 PID2=$(printf '%s\n' "$STATUS2" | sed -n 's/.*(pid \([0-9][0-9]*\)).*/\1/p' | head -n 1)
-if [ -z "$PID1" ] || [ "$PID1" != "$PID2" ]; then
+if [ "$PID1" != "$PID2" ]; then
     echo "ОШИБКА: служба $SERVICE перезапускается (crash-loop). Выполняю откат кода."
     rollback
     exit 4

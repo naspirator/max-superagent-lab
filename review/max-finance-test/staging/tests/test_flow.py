@@ -256,3 +256,30 @@ def test_confirm_duplicate_is_rejected(tmp_path):
     store.record_confirmed(report, None, b"same", 1)
     with pytest.raises(ValueError):
         store.record_confirmed(report, None, b"same", 1)
+
+
+@pytest.mark.asyncio
+async def test_confirm_of_holdout_photo_is_saved_as_holdout(tmp_path):
+    store = make_store(tmp_path)
+    photo = b"holdout-photo-bytes"
+    store.import_holdout([{
+        "image": "20261126_210217.jpg",
+        "sha256": hashlib.sha256(photo).hexdigest(),
+        "split": "holdout",
+    }])
+    path = store.input_dir / "photo.jpg"
+    path.write_bytes(photo)
+    report = Report(
+        report_date="2026-11-27",
+        photo_path=str(path),
+        photo_reviewed=True,
+        items=[Item([Decimal("1000")], category="nal")],
+        version=1,
+    )
+    handlers = ModeHandlers(store, client=None, admin_id=1)
+    query = FakeQuery("tt:nonce:confirm:1")
+    await handlers._confirm(query, report, 1)
+    assert len(store.examples("holdout")) == 1
+    assert store.examples("train") == []
+    assert "holdout" in query.message.answers[-1]
+    assert "Google" in query.message.answers[-1]

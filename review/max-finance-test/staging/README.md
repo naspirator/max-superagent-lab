@@ -12,9 +12,10 @@ Google-таблица не используются.
   (`import`, вызов `handle_photo`, включение router в `main`).
 - `finance_v3.py`, `ocr_v3.py`, `reports.py`, `sheets_v3.py` — копии текущих
   рабочих модулей без изменений (для diff и тестов).
-- `tests/` — 112 тестов нового режима и изоляции.
+- `tests/` — 117 тестов нового режима и изоляции.
 - `tests_baseline/` — 7 характеризационных тестов действующего кода.
-- `tools/` — проверка API, линий, резервной копии, сравнение OCR, макет UI.
+- `tools/` — проверка API, линий, резервной копии, сравнение OCR, макет UI,
+  импорт реестра отложенной выборки (`import_holdout.py`).
 - `deploy/` — скрипты резервного копирования, установки после согласования и
   отката.
 
@@ -24,6 +25,8 @@ Google-таблица не используются.
 python -m pip install -r requirements.txt
 python -m pytest tests tests_baseline -q
 python tools/verify_regression_catches_settings_bug.py
+sh deploy/tests/simulate-install.sh
+sh deploy/tests/simulate-recovery.sh
 ```
 
 То же выполняет job `maxfinance-test` в `.github/workflows/ci.yml`:
@@ -42,6 +45,10 @@ python tools\evaluate.py
 - Установка в `/root/max-finance-stage` — только после явного согласования
   владельца (`OWNER_APPROVED=1`).
 - Перед установкой: `sh deploy/tests/simulate-install.sh` (локальная проверка
-  логики, PROD не затрагивается).
+  логики, PROD не затрагивается). Скрипты резервного копирования и отката
+  проверяются так же: `sh deploy/tests/simulate-recovery.sh`.
 - Без `OWNER_APPROVED=1` установщик делает только проверку пакета.
+- Реестр отложенной выборки: `python tools/import_holdout.py --manifest
+  ../testdata/manifest.json --root <папка данных>`. После импорта подтверждение
+  фото из `holdout` сохраняется как `holdout` и не попадает в `few_shot`.
 - Все секреты остаются в рабочей папке; в staging их нет.

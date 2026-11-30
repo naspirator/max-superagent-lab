@@ -21,9 +21,11 @@ from .aliases import DEFAULT_ALIASES, REQUIRED_STAFF, AliasBook, normalize_alias
 from .model import Report, classify_errors
 
 TEST_DB_NAME = "test_finance.db"
-SCHEMA_VERSION = 1
-# Полный набор таблиц схемы версии 1. Отсутствие любой из них означает, что
-# база не «пустая», а повреждённая или восстановленная частично.
+# Схема 2: добавлена таблица holdout — реестр отложенной выборки.
+SCHEMA_VERSION = 2
+# Обязательный набор таблиц схемы. Отсутствие любой из них означает, что база
+# не «пустая», а повреждённая или восстановленная частично. holdout сюда не
+# входит: см. комментарий под кортежем.
 REQUIRED_TABLES = (
     "meta",
     "staff",
@@ -35,6 +37,9 @@ REQUIRED_TABLES = (
     "examples",
     "audit",
 )
+# holdout сознательно не входит в REQUIRED_TABLES: таблица появилась в схеме 2
+# и создаётся через CREATE TABLE IF NOT EXISTS. Иначе база, установленная до
+# схемы 2, считалась бы повреждённой и включила бы fail closed без причины.
 
 
 class IsolationError(RuntimeError):
@@ -55,6 +60,14 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _norm_sha(value: Any) -> str:
+    """Проверить и нормализовать SHA-256 из манифеста фотобазы."""
+    text = str(value or "").strip().lower()
+    if len(text) != 64 or any(ch not in "0123456789abcdef" for ch in text):
+        raise ValueError("Некорректный SHA-256 фотографии")
+    return text
 
 
 class ModeStore:
@@ -95,6 +108,21 @@ class ModeStore:
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
 
+    def _tables(self) -> set[str]:
+        """Имена таблиц в существующем файле БД (пусто, если файла нет)."""
+        if not self.db_path.is_file():
+            return set()
+        try:
+            with closing(sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)) as db:
+                return {
+                    row[0]
+                    for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+        except sqlite3.Error:
+            return set()
+
     def _has_schema(self) -> bool:
         """Есть ли в файле БД настоящая схема тестового режима.
 
@@ -103,18 +131,10 @@ class ModeStore:
         Такой файл нельзя считать восстановленной базой, иначе режим
         пользователя снова станет WORK.
         """
-        if not self.db_path.is_file():
+        if not set(REQUIRED_TABLES).issubset(self._tables()):
             return False
         try:
             with closing(sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)) as db:
-                present = {
-                    row[0]
-                    for row in db.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table'"
-                    )
-                }
-                if not set(REQUIRED_TABLES).issubset(present):
-                    return False
                 return db.execute(
                     "SELECT 1 FROM meta WHERE key='schema_version'"
                 ).fetchone() is not None
@@ -124,6 +144,7 @@ class ModeStore:
     def initialize(self) -> None:
         installed = self.root / "installed"
         had_schema = self._has_schema()
+        had_holdout = "holdout" in self._tables()
         # Режим уже был установлен, а базы (или её схемы) больше нет: это
         # потеря данных, а не первая установка.
         broken = installed.is_file() and not had_schema
@@ -156,9 +177,23 @@ class ModeStore:
                 CREATE TABLE IF NOT EXISTS audit(
                     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
                     action TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS holdout(
+                    photo_sha TEXT PRIMARY KEY, image TEXT, note TEXT,
+                    imported_at TEXT NOT NULL);
                 """
             )
             db.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+            if had_schema and not had_holdout:
+                # Миграция схемы 1 -> 2: таблица holdout уже создана выше.
+                # Версия поднимается, чтобы состояние было видно в базе.
+                db.execute(
+                    "UPDATE meta SET value=? WHERE key='schema_version'",
+                    (str(SCHEMA_VERSION),),
+                )
+                db.execute(
+                    "INSERT INTO audit(user_id,action,detail,created_at) VALUES (NULL,?,?,?)",
+                    ("schema_migrated", "holdout_table_added", _now()),
+                )
             db.execute("INSERT OR IGNORE INTO meta VALUES ('engine_version', 'test-ocr-1.0')")
             db.execute("INSERT OR IGNORE INTO meta VALUES ('created_at', ?)", (_now(),))
             db.execute("INSERT OR IGNORE INTO settings VALUES ('mode', 'WORK')")
@@ -410,6 +445,61 @@ class ModeStore:
                 (user_id, action[:80], detail[:2000], _now()),
             )
 
+    # ---------- отложенная выборка ----------
+
+    def import_holdout(self, records: list[dict[str, Any]], source: str = "") -> int:
+        """Занести SHA-256 отложенной выборки из манифеста фотобазы.
+
+        В реестр попадают только записи со split="holdout". Реестр читается
+        при подтверждении примера: фото из него не становится обучающим.
+        Возвращает число добавленных отпечатков.
+        """
+        added = 0
+        with closing(self.connect()) as db, db:
+            for record in records:
+                if not isinstance(record, dict):
+                    raise ValueError("Запись holdout должна быть объектом")
+                if str(record.get("split") or "").strip().lower() != "holdout":
+                    continue
+                sha = _norm_sha(record.get("sha256"))
+                if db.execute(
+                    "SELECT 1 FROM holdout WHERE photo_sha=?", (sha,)
+                ).fetchone():
+                    continue
+                db.execute(
+                    "INSERT INTO holdout(photo_sha,image,note,imported_at) VALUES (?,?,?,?)",
+                    (
+                        sha,
+                        str(record.get("image") or ""),
+                        str(record.get("reason") or ""),
+                        _now(),
+                    ),
+                )
+                added += 1
+        self.audit(None, "holdout_imported", f"added={added} source={source}"[:2000])
+        return added
+
+    def holdout_photos(self) -> list[dict[str, Any]]:
+        """Реестр отложенной выборки."""
+        with closing(self.connect()) as db:
+            return [dict(row) for row in db.execute("SELECT * FROM holdout ORDER BY photo_sha")]
+
+    def is_holdout(self, photo_sha: str) -> bool:
+        """Входит ли отпечаток фотографии в отложенную выборку."""
+        text = str(photo_sha or "").strip().lower()
+        if not text:
+            return False
+        with closing(self.connect()) as db:
+            return db.execute(
+                "SELECT 1 FROM holdout WHERE photo_sha=?", (text,)
+            ).fetchone() is not None
+
+    def is_holdout_photo(self, photo_bytes: bytes) -> bool:
+        """Входит ли сама фотография (по содержимому) в отложенную выборку."""
+        if not photo_bytes:
+            return False
+        return self.is_holdout(_sha256_bytes(photo_bytes))
+
     # ---------- примеры ----------
 
     def record_confirmed(self, report: Report, original: Report | None, photo_bytes: bytes,
@@ -423,6 +513,11 @@ class ModeStore:
         photo_sha = _sha256_bytes(photo_bytes)
         if report.photo_sha and report.photo_sha != photo_sha:
             raise ValueError("Фотография не совпадает с черновиком")
+        # Реестр отложенной выборки: фото из него не попадает в обучающие
+        # примеры даже при подтверждении владельцем. Просить train бесполезно:
+        # выборка определяется манифестом фотобазы, а не вызывающим кодом.
+        if self.is_holdout(photo_sha):
+            split = "holdout"
         with closing(self.connect()) as db:
             if db.execute(
                 "SELECT 1 FROM examples WHERE photo_sha=? AND report_date=?",
@@ -448,7 +543,7 @@ class ModeStore:
             example_id = cursor.lastrowid
             db.execute(
                 "INSERT INTO audit(user_id,action,detail,created_at) VALUES (?,?,?,?)",
-                (user_id, "example_confirmed", f"id={example_id} date={report.report_date} errors={','.join(error_types)}", _now()),
+                (user_id, "example_confirmed", f"id={example_id} date={report.report_date} split={split} errors={','.join(error_types)}", _now()),
             )
         return example_id
 

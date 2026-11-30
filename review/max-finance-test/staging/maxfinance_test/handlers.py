@@ -1555,7 +1555,13 @@ class ModeHandlers:
 
                 )
 
-            example_id = self.store.record_confirmed(report, original, photo, uid, "train")
+            # Фото из реестра отложенной выборки сохраняется только как holdout:
+
+            # такой пример не попадёт ни в few-shot, ни в настройку распознавания.
+
+            split = "holdout" if self.store.is_holdout_photo(photo) else "train"
+
+            example_id = self.store.record_confirmed(report, original, photo, uid, split)
 
         except Exception as exc:
 
@@ -1565,15 +1571,33 @@ class ModeHandlers:
 
         self._drop(uid)
 
-        await query.message.answer(
+        if split == "holdout":
 
-            "✅ Тестовый отчёт подтверждён и сохранён в базу примеров.\n"
+            text = (
 
-            f"ID примера: {example_id}\n"
+                "✅ Фотография входит в отложенную выборку (holdout).\n"
 
-            "В рабочую Google-таблицу ничего не отправлено."
+                f"ID примера: {example_id}\n"
 
-        )
+                "Пример сохранён как holdout и не попадёт ни в few-shot, ни в настройку.\n"
+
+                "В рабочую Google-таблицу ничего не отправлено."
+
+            )
+
+        else:
+
+            text = (
+
+                "✅ Тестовый отчёт подтверждён и сохранён в базу примеров.\n"
+
+                f"ID примера: {example_id}\n"
+
+                "В рабочую Google-таблицу ничего не отправлено."
+
+            )
+
+        await query.message.answer(text)
 
 
 
