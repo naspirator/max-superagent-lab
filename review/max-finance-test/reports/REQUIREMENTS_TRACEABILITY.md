@@ -1,8 +1,9 @@
 # Трассировка цели → артефакты → проверки
 
-Код проверен на `0fb30c2` (`review/max-finance-test-20261127`, PR #38); этот
-файл добавлен docs-коммитом поверх — код с `cad6262` не менялся.
-Все прогоны ниже — в чистом клоне ветки на `0fb30c2`, 27.11.2026 23:12 MSK.
+Код проверен на `196b49d` (`review/max-finance-test-20261127`, PR #38).
+Прогоны 27.11.2026 выполнялись на `0fb30c2`; после цикла 10 код менялся
+(`1650a71` — исправления REVISE, `196b49d` — шаг CI с симулятором
+восстановления), поэтому счётчики ниже пересчитаны на `196b49d`.
 
 ## 1. Найти проект, фотобазу и сервер
 
@@ -19,7 +20,7 @@
 
 | Код | Проверки |
 |---|---|
-| `deploy/backup-production.sh` (проект + `.env` + `finance.db`, sha256 и PRAGMA integrity_check) | `tests/test_store.py` (17 passed): `test_backup_includes_input_photos`, `test_backup_restore_and_tamper_detection`, `test_backup_restore_keeps_mode_markers`, `test_restore_rewrites_photo_path_in_undo_history`, `test_verify_backup_requires_photo_from_database` |
+| `deploy/backup-production.sh` (проект + `.env` + согласованный снимок `finance.db`, sha256, проверка базы ИЗ АРХИВА) | `tests/test_store.py` (17 passed): `test_backup_includes_input_photos`, `test_backup_restore_and_tamper_detection`, `test_backup_restore_keeps_mode_markers`, `test_restore_rewrites_photo_path_in_undo_history`, `test_verify_backup_requires_photo_from_database`; `deploy/tests/simulate-recovery.sh` R1–R2 (состав архива, отрицательный контроль базы из архива) |
 
 Копия 32,6 МБ на телефоне и на Windows, SHA-256 и восстановление проверены:
 `reports/backup-verification.json`.
@@ -58,20 +59,25 @@
 | Код | Проверки |
 |---|---|
 | `maxfinance_test/store.py` (эталоны, holdout, ошибки) | `tests/test_store.py`: `test_confirmed_example_requires_valid_report`, `test_duplicate_confirmation_is_rejected`, `test_holdout_never_used_for_few_shot`, `test_error_types_recorded`, `test_export_examples` |
+| Реестр holdout по SHA-256: `holdout(photo_sha,...)`, принудительный `split="holdout"` | `tests/test_holdout.py` (4 passed): `test_holdout_photo_never_becomes_training_example`, `test_holdout_import_is_idempotent_and_skips_train`, `test_holdout_import_rejects_broken_sha`, `test_holdout_table_is_added_to_existing_database`; `tests/test_flow.py::test_confirm_of_holdout_photo_is_saved_as_holdout`; импорт — `tools/import_holdout.py` (на реальном манифесте: 5 записей) |
 
 ## 8. Тестирование
 
 | Прогон | Результат |
 |---|---|
-| Полный набор в чистом клоне | 112 + 7 baseline, `exit=0` |
-| По файлам (для матрицы) | model 30, ui 11, flow 7, ocr 13, aliases 8, store 17, isolation 7, dispatch 4, cycle3 15, baseline 7 — все exit=0 |
+| Полный набор в чистом клоне | 117 + 7 baseline, `exit=0` |
+| По файлам (для матрицы) | model 30, ui 11, flow 8, ocr 13, aliases 8, store 17, holdout 4, isolation 7, dispatch 4, cycle3 15, baseline 7 — все exit=0 |
 | Отрицательный контроль | `OLD_IMPLEMENTATION=FAIL`, `CURRENT_IMPLEMENTATION=PASS`, `NEGATIVE_CONTROL=OK` |
-| Независимый прогон в CI | run 46060253125 (head `0fb30c2`) — success, все шаги |
+| Симуляторы развёртывания | установщик 9/9, восстановление 10/10 (`deploy/tests/`) |
+| Независимый прогон в CI | run 46455581383 (head `196b49d`) — success: 124 passed, отрицательный контроль OK, установщик 9/9, восстановление 10/10 |
 
-## 9. Независимая проверка Superagent — **ожидает действия владельца**
+## 9. Независимая проверка Superagent — **REVISE, исправлено, нужен новый вердикт**
 
-Нужен Issue в `naspirator/max-superagent-lab` от `naspirator` (агент пропускает
-свои задачи). Текст готов: `reports/SUPERAGENT_TRIGGER.md`.
+Цикл 10 (30.11.2026): `VERDICT: REVISE` в PR #38 — 1 BLOCKER (откат PROD под
+работающим ботом) и 3 MAJOR (ложный `INSTALLED`, holdout в обучающих примерах,
+проверка исходной базы вместо базы из архива). Исправления — `1650a71`,
+шаг CI — `196b49d`. Подробно: `reports/REVIEW_RESPONSE.md` (раздел десятого
+цикла). Текст повторного запроса: `reports/SUPERAGENT_TRIGGER.md`.
 
 ## 10. Независимая приёмка ChatGPT
 
@@ -84,9 +90,11 @@
 
 | Механизм | Где |
 |---|---|
-| Установщик по умолчанию только проверяет пакет | `deploy/install-test-mode.sh:15,52-53` (`OWNER_APPROVED`), 7 сценариев симуляции PASS |
-| Откат к резервной копии | `deploy/rollback-production.sh` (DRY_RUN без `APPLY=1`) |
+| Установщик по умолчанию только проверяет пакет | `deploy/install-test-mode.sh` (`OWNER_APPROVED`, 9 сценариев симуляции PASS) |
+| Откат к резервной копии | `deploy/rollback-production.sh` (DRY_RUN без `APPLY=1`; отказ при работающей службе; 10 сценариев симуляции PASS) |
 | PROD не менялся | `bot.py` `48fbb5d6…`, `finance.db` `438ecc57…` — совпадают с копией; тестовых артефактов нет |
 
 Итог: пункты 1–4, 6, 8, 11 закрыты доказательствами; 5 и 7 — покрыты тестами;
-9 и 10 — внешние проверки, ожидают человека.
+9 — вердикт REVISE получен и исправлен, ждёт повторной проверки; 10 — APPROVE
+девятого цикла относится к коду `cad6262`; по коду после цикла 10 новый
+вердикт ChatGPT не запрашивался (решение владельца).

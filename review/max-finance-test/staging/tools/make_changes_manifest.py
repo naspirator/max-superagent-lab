@@ -1,8 +1,18 @@
+"""Пересобрать reports/changes.diff: diff bot.py + манифест файлов staging.
+
+Пути по умолчанию берутся от расположения этого файла (staging/../reports),
+поэтому манифест собирается из репозитория, а не из внешней папки.
+Diff bot.py лежит вне репозитория; если его нет рядом с отчётами, путь задаётся
+переменной окружения BOT_DIFF.
+"""
 import hashlib
+import os
 from pathlib import Path
 
-root = Path(r"E:\MAX-FINANCE-TEST")
-diff = (root / "reports/bot.diff").read_text(encoding="utf-8").lstrip("\ufeff")
+STAGING = Path(__file__).resolve().parents[1]
+root = Path(os.environ.get("MAX_FINANCE_ROOT", STAGING.parent))
+diff_path = Path(os.environ.get("BOT_DIFF", "/mnt/e/MAX-FINANCE-TEST/reports/bot.diff"))
+diff = diff_path.read_text(encoding="utf-8").lstrip("\ufeff")
 lines = [
     "# MAX FINANCE TEST — изменения относительно действующего кода",
     "",
@@ -22,7 +32,7 @@ lines = [
     "| Файл | SHA-256 | Байт |",
     "|---|---:|---:|",
 ]
-base = root / "staging"
+base = STAGING
 skip_tools = {
     "chatgpt_attach_menu.ps1", "chatgpt_click_paste.ps1", "chatgpt_click_send.ps1",
     "chatgpt_dump_text.ps1", "chatgpt_edits_list.ps1", "chatgpt_enter.ps1",

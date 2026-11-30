@@ -105,3 +105,89 @@ PROD-бота MAX FINANCE.
   `staging/README.md` и отчёты).
 - CI на вершине: run 46065132876 — success.
 - Superagent-ревью остаётся единственной незакрытой независимой проверкой.
+
+## Обновление после десятого цикла (30.11.2026, 19:10 MSK)
+
+- Superagent-ревью получено: цикл 10 — **REVISE** (`VERDICT: REVISE` в PR #38,
+  комментарий от `naspirator`, 30.11.2026 15:40 UTC). Отдельный Issue для этого
+  не понадобился.
+- Все четыре замечания исправлены: `1650a71` (код, тесты, симуляторы),
+  `196b49d` (шаг CI с симулятором восстановления).
+- Ветка: `review/max-finance-test-20261127`, HEAD `196b49d`. Всё после него —
+  только отчёты.
+- CI: run 46455581383 — success, 124 passed, `NEGATIVE_CONTROL=OK`,
+  установщик 9/9, восстановление 10/10.
+
+### Что нужно для повторной проверки
+
+Новый Issue от `naspirator` (человек): https://github.com/naspirator/max-superagent-lab/issues/new
+
+**Заголовок:**
+
+```text
+MAX Review: PR #38 @196b49d2dea
+```
+
+**Текст:**
+
+```text
+@max535max You are MAX Reviewer, an independent reviewer. Do not modify files, push, approve or merge.
+Review pull request #38 at commit 196b49d2dea2a16264118fefc674ef8a15289d85 (last commit with code or CI; everything after it is reports only - verify with: git log --name-only 196b49d..origin/review/max-finance-test-20261127) in naspirator/max-superagent-lab against main.
+
+Previous verdict (cycle 10) was REVISE with 1 BLOCKER and 3 MAJOR. They were fixed in 1650a71. Check exactly these four, and try to break the new logic:
+
+1. BLOCKER deploy/rollback-production.sh - the project path is now checked inside
+   Ubuntu (proot-distro login), not in Termux; the archive is verified (gzip -t,
+   SHA-256, all five code files, PRAGMA integrity_check of the DB extracted from
+   the archive) before anything changes; sv down must succeed AND be confirmed by
+   sv status, otherwise no files are touched; any restore failure leaves the
+   service stopped (exit codes 2/3/4/5/6); stale finance.db-wal/-shm are removed
+   after a DB restore and the restored DB is rechecked.
+2. MAJOR deploy/install-test-mode.sh - sv restart errors abort with code rollback;
+   the install only reports INSTALLED when the PID actually changed, so a silent
+   no-op restart is detected.
+3. MAJOR holdout leak - schema 2 adds table holdout(photo_sha,image,note,
+   imported_at); record_confirmed forces split="holdout" for a SHA-256 registered
+   in the registry even if the caller asks for train; the owner sees it in the
+   confirmation message; tools/import_holdout.py imports the registry from the
+   photo-base manifest.json.
+4. MAJOR deploy/backup-production.sh - the DB is snapshotted through the sqlite3
+   backup API (consistent while the bot writes), finance.db/-wal/-shm are excluded
+   from tar and the snapshot is added once; integrity_check and the report count
+   are checked on the DB extracted FROM THE CREATED ARCHIVE; the archive and its
+   .sha256 are deleted if any check fails.
+
+Regression evidence (try to falsify it):
+- tests/test_holdout.py (4 tests), tests/test_flow.py::test_confirm_of_holdout_photo_is_saved_as_holdout
+- deploy/tests/simulate-install.sh scenarios 8 (restart error) and 9 (restart "ok", old PID stays)
+- deploy/tests/simulate-recovery.sh R1-R10; R2 is the negative control proving the DB inside the archive is what gets checked
+- CI run 46455581383 on 196b49d: 124 passed, NEGATIVE_CONTROL=OK, installer 9/9, recovery 10/10
+- reports/REVIEW_RESPONSE.md, section "Десятый цикл"
+
+Original task:
+Модернизировать действующий проект MAX FINANCE (Telegram-бот распознавания
+рукописных финансовых отчётов шиномонтажа с записью в Google Таблицы): найти
+проект, фотобазу и сервер; сделать полную резервную копию; реализовать
+изолированный режим «MAX FINANCE TEST» в том же боте с полным ручным
+редактированием, линией распознавания, словарём сотрудников и базой
+подтверждённых примеров; провести тестирование, независимую проверку Superagent
+и независимую приёмку ChatGPT, не внедряя изменения в PROD без явного
+согласования владельца.
+
+Where to look:
+- Fixes: git diff cad6262..196b49d -- review/max-finance-test/staging
+- Reports: review/max-finance-test/reports/ (REVIEW_RESPONSE.md, FINAL_STATUS.md,
+  ci-run.txt, REQUIREMENTS_TRACEABILITY.md)
+- Code: review/max-finance-test/staging/ (bot.py, maxfinance_test/*)
+- Deploy: review/max-finance-test/staging/deploy/ (install-test-mode.sh,
+  rollback-production.sh, backup-production.sh, tests/simulate-*.sh)
+
+Actions:
+- Check that each finding is fixed in the code itself, not only described in reports.
+- If useful: cd review/max-finance-test/staging && python -m pip install -r requirements.txt && python -m pytest tests tests_baseline && sh deploy/tests/simulate-install.sh && sh deploy/tests/simulate-recovery.sh
+- Post exactly one comment on PR #38:
+  gh pr comment 38 --repo naspirator/max-superagent-lab --body "..."
+- Verdict format: first line VERDICT: APPROVE | REVISE | BLOCKED, then only new
+  BLOCKER/MAJOR findings with file and line. Do not publish review and do not
+  change the PR.
+```
