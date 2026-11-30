@@ -2,7 +2,7 @@
 
 Superagent работает: WSL-дистрибутив `Ubuntu-Superagent`, панель
 `http://127.0.0.1:3082`, источник GitHub включён. PR #38 создан; актуальная
-вершина и вердикты — в обновлениях в конце файла (сейчас `0cf75c0`).
+вершина и вердикты — в обновлениях в конце файла (сейчас `9344a91`).
 
 ## Почему проверка не запустилась сама
 
@@ -452,3 +452,103 @@ Actions:
   BLOCKER/MAJOR findings with file and line. Do not publish review and do not
   change the PR.
 ```
+
+## Обновление после четырнадцатого цикла (30.11.2026, 23:55 MSK)
+
+- Superagent-ревью получено: цикл 14 — **REVISE** (`VERDICT: REVISE` в PR #38,
+  два MAJOR: остановка принималась только при rc=1, хотя runit может вернуть
+  rc=0 при `down:`; повторная проверка после импорта не была fail-closed).
+- Исправлено в `9344a91`: единый предикат подтверждённой остановки `down:`
+  на обоих этапах; при неподтверждённой остановке файлы не откатываются
+  (rc=5); добавлены сценарии 20–24 установщика.
+- Ветка: `review/max-finance-test-20261127`, HEAD `9344a91`. Всё после него —
+  отчёты и README.
+- CI: run 46507952898 — success, 128 passed, `NEGATIVE_CONTROL=OK`,
+  установщик 24/24, восстановление 14/14.
+
+### Что нужно для повторной проверки
+
+Новый Issue от `naspirator` (человек): https://github.com/naspirator/max-superagent-lab/issues/new
+
+**Заголовок:**
+
+```text
+MAX Review: PR #38 @9344a91ffa5
+```
+
+**Текст:**
+
+```text
+@max535max You are MAX Reviewer, an independent reviewer. Do not modify files, push, approve or merge.
+Review pull request #38 at commit 9344a91ffa511bad53bc61584024df5dfd060e3a (last commit with code or tests; everything after it is reports and the README - verify with: git log --name-only 9344a91..origin/review/max-finance-test-20261127) in naspirator/max-superagent-lab against main.
+
+The latest verdict was REVISE with 2 MAJOR. They were fixed in 9344a91. Check exactly these findings, and try to break the new logic:
+
+1. MAJOR deploy/install-test-mode.sh - the stop confirmation now uses one
+   predicate: the state word from sv status must be down:. The exit code is not
+   used for the verdict: runit may return rc=0 while successfully reading the
+   down: state, and the installer accepts that. sv down with a non-zero exit code
+   does not abort immediately; the state is checked in a 10x1s loop. A failed or
+   unconfirmed stop aborts with rc=2 before any file is replaced.
+2. MAJOR deploy/install-test-mode.sh - after the holdout import the same down:
+   predicate is required. An empty sv status output, fail:/warning:/unable to and
+   a stop that cannot be confirmed no longer pass the check. In those cases the
+   installer tries to stop the service and confirm the state; if confirmed, it
+   rolls the code back (rc=4); if not confirmed, it does NOT restore files over a
+   possibly running service and aborts with rc=5, leaving the installed code in
+   place (the holdout registry is already imported at that point).
+
+Regression evidence (try to falsify it):
+- scenario 20 - sv status returns rc=0 with down:; the install completes with
+  INSTALLED, down_bot=old and holdout_at_start=yes
+- scenario 21 - empty sv status output after the import is not accepted as a
+  stop; the installer retries, confirms down:, rolls the code back (rc=4)
+- scenario 22 - sv status fails after the import; the stop cannot be confirmed:
+  rc=5, files are NOT restored, no INSTALLED
+- scenario 23 - service is started by someone during the import and a repeated
+  sv down does not work: rc=5, files are NOT restored, no INSTALLED
+- scenario 24 - service is started during the import but the repeated sv down
+  confirms down:: rollback (rc=4), bot.py is old again
+- deploy/tests/simulate-recovery.sh (14 scenarios, unchanged)
+- CI run 46507952898 on 9344a91: 128 passed, NEGATIVE_CONTROL=OK, installer
+  24/24, recovery 14/14
+- reports/REVIEW_RESPONSE.md, section "Цикл 14"
+
+Original task:
+Модернизировать действующий проект MAX FINANCE (Telegram-бот распознавания
+рукописных финансовых отчётов шиномонтажа с записью в Google Таблицы): найти
+проект, фотобазу и сервер; сделать полную резервную копию; реализовать
+изолированный режим «MAX FINANCE TEST» в том же боте с полным ручным
+редактированием, линией распознавания, словарём сотрудников и базой
+подтверждённых примеров; провести тестирование, независимую проверку Superagent
+и независимую приёмку ChatGPT, не внедряя изменения в PROD без явного
+согласования владельца.
+
+Where to look:
+- Fixes: git diff 0cf75c0..9344a91 -- review/max-finance-test/staging
+- Reports: review/max-finance-test/reports/ (REVIEW_RESPONSE.md, FINAL_STATUS.md,
+  ci-run.txt, REQUIREMENTS_TRACEABILITY.md)
+- Code: review/max-finance-test/staging/ (bot.py, maxfinance_test/*)
+- Deploy: review/max-finance-test/staging/deploy/ (install-test-mode.sh,
+  rollback-production.sh, backup-production.sh, tests/simulate-*.sh)
+
+Actions:
+- Check that the finding is fixed in the code itself, not only described in reports.
+- If useful: cd review/max-finance-test/staging && python -m pip install -r requirements.txt && python -m pytest tests tests_baseline && sh deploy/tests/simulate-install.sh && sh deploy/tests/simulate-recovery.sh
+- Post exactly one comment on PR #38:
+  gh pr comment 38 --repo naspirator/max-superagent-lab --body "..."
+- Verdict format: first line VERDICT: APPROVE | REVISE | BLOCKED, then only new
+  BLOCKER/MAJOR findings with file and line. Do not publish review and do not
+  change the PR.
+```
+
+### Ответ на возможные вопросы
+
+- Почему rc не используется для остановки: runit может вернуть 0 при
+  успешном чтении состояния `down:`; вердикт выносится по слову состояния,
+  а `fail:`/`warning:`/`unable to` переводят состояние в error.
+- Почему при неподтверждённой остановке нет отката: восстановление файлов
+  поверх возможно работающей службы запрещено; реестр holdout к этому моменту
+  уже импортирован, поэтому новый код не может принять данные без защиты.
+- Все 24 сценария установщика и 14 сценариев восстановления проходят локально
+  и в CI; сценарий 20 воспроизводит именно контрпример с rc=0.
