@@ -98,6 +98,12 @@ jobs:
           set -euo pipefail
           sh deploy/tests/simulate-install.sh 2>&1 | tee ci-results/installer.log
 
+      - name: Recovery simulation
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh deploy/tests/simulate-recovery.sh 2>&1 | tee ci-results/recovery.log
+
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
